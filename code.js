@@ -1,9 +1,11 @@
 // 图层清理 - Figma Plugin (ES2019 compatible, no bundler needed)
-figma.showUI(__html__, { width: 340, height: 560, themeColors: true });
+figma.showUI(__html__, { width: 340, height: 590, themeColors: true });
 
 var alphaCache = {};
 var alphaSeq = 0;
 var pendingAlpha = {};
+var compareSeq = 0;
+var pendingCompare = {};
 
 function postSelectionInfo() {
   figma.ui.postMessage({
@@ -222,6 +224,41 @@ function fitCoversBox(rectBox, imgW, imgH) {
   return Math.abs(boxRatio - imgRatio) / boxRatio < 0.02;
 }
 
+async function exportNodePng(node) {
+  var maxDim = Math.max(node.width || 1, node.height || 1);
+  var scale = maxDim > 1000 ? 1000 / maxDim : 1;
+  return await node.exportAsync({
+    format: 'PNG',
+    constraint: { type: 'SCALE', value: scale }
+  });
+}
+
+function comparePngViaUI(beforeBytes, afterBytes) {
+  return new Promise(function (resolve) {
+    var id = ++compareSeq;
+    var timer = setTimeout(function () {
+      if (pendingCompare[id]) {
+        delete pendingCompare[id];
+        resolve({ sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 });
+      }
+    }, 15000);
+    pendingCompare[id] = function (res) {
+      clearTimeout(timer);
+      resolve(res);
+    };
+    figma.ui.postMessage({
+      type: 'compare-png',
+      id: id,
+      beforeBytes: beforeBytes,
+      afterBytes: afterBytes
+    });
+  });
+}
+
+function isPixelMatch(cmp) {
+  return Boolean(cmp && cmp.sameSize && cmp.maxDiff <= 4 && cmp.meanDiff <= 0.3);
+}
+
 // --- Occluded Bottom Image Detection ---
 
 function getClipRect(cover) {
@@ -272,13 +309,34 @@ async function isOpaqueFullCoverOccluder(entry, clipRect, opts) {
   if (entry.blendMode && entry.blendMode !== 'NORMAL' && entry.blendMode !== 'PASS_THROUGH') return false;
   if (hasCornerRadius(node)) return false;
   if (node.fills === figma.mixed || !Array.isArray(node.fills)) return false;
+  if (Array.isArray(node.effects)) {
+    for (var ei = 0; ei < node.effects.length; ei++) {
+      var eff = node.effects[ei];
+      if (eff && eff.visible !== false && eff.type === 'LAYER_BLUR') return false;
+    }
+  }
 
   var box = getBox(node);
-  if (!boxCovers(box, clipRect, opts.edgeTolerance)) return false;
+  var testBox = box;
+  var rotDeg = Math.abs(node.rotation || 0);
+  if (rotDeg > 1e-4) {
+    var rad = (rotDeg * Math.PI) / 180;
+    var sinR = Math.abs(Math.sin(rad));
+    var shrinkX = (typeof node.width === 'number' ? node.width : box.width) * sinR;
+    var shrinkY = (typeof node.height === 'number' ? node.height : box.height) * sinR;
+    testBox = {
+      x: box.x + shrinkX,
+      y: box.y + shrinkY,
+      width: Math.max(0, box.width - 2 * shrinkX),
+      height: Math.max(0, box.height - 2 * shrinkY)
+    };
+  }
+  if (!boxCovers(testBox, clipRect, opts.edgeTolerance)) return false;
 
   for (var i = 0; i < node.fills.length; i++) {
     var f = node.fills[i];
     if (f.visible === false) continue;
+    if (f.blendMode && f.blendMode !== 'NORMAL') continue;
     var fOp = typeof f.opacity === 'number' ? f.opacity : 1;
     if (fOp < 0.999) continue;
 
@@ -649,10 +707,43 @@ async function runPreview(opts) {
     hiddenCount: hiddenList.length,
     redundantImageCount: redundantImageCount,
     gapFixCount: gapFixCount,
+    verifyPixels: Boolean(opts.verifyPixels),
     emptyFrameCount: emptyFrameCount,
     containerFrameCount: containerFrameCount,
     alignCount: alignCount
   };
+}
+
+function saveAndApplyGapFix(gapFix) {
+  if (!gapFix) return null;
+  var saved = [];
+  for (var g = 0; g < gapFix.targets.length; g++) {
+    var node = gapFix.targets[g];
+    if (node.removed) continue;
+    saved.push({ node: node, x: node.x, y: node.y, width: node.width, height: node.height });
+    node.x = node.x + gapFix.dx;
+    node.y = node.y + gapFix.dy;
+    node.resize(node.width + gapFix.dw, node.height + gapFix.dh);
+  }
+  return saved;
+}
+
+function restoreGapFix(saved) {
+  if (!saved) return;
+  for (var i = 0; i < saved.length; i++) {
+    var s = saved[i];
+    if (s.node.removed) continue;
+    s.node.x = s.x;
+    s.node.y = s.y;
+    s.node.resize(s.width, s.height);
+  }
+}
+
+function recordPreserved(stats, coverName, layerName) {
+  stats.imagesPreservedByVerify++;
+  if (stats.preservedDetails.length < 10) {
+    stats.preservedDetails.push(coverName + ' / ' + layerName);
+  }
 }
 
 async function runExecute(opts) {
@@ -666,6 +757,9 @@ async function runExecute(opts) {
     pageName: figma.currentPage.name,
     hiddenDeleted: 0,
     imagesDeleted: 0,
+    imagesPreservedByVerify: 0,
+    pixelVerifiedCovers: 0,
+    preservedDetails: [],
     gapFixed: 0,
     emptyFramesConverted: 0,
     containerFramesConverted: 0,
@@ -685,8 +779,9 @@ async function runExecute(opts) {
     targets = targets.filter(function (n) { return !n.removed; });
   }
 
-  // 2. Delete occluded bottom images (+ optional subpixel seam repair)
+  // 2. Delete occluded bottom images (+ optional pixel-diff verification & subpixel seam repair)
   if (opts.deleteRedundantImages) {
+    var occlusionTasks = [];
     for (var i = 0; i < targets.length; i++) {
       var cover = targets[i];
       if (cover.removed || (cover.type !== 'GROUP' && cover.type !== 'FRAME')) continue;
@@ -695,25 +790,110 @@ async function runExecute(opts) {
         fixSubpixelGap: opts.fixSubpixelGap,
         edgeTolerance: 1.5
       });
-      if (!res) continue;
+      if (res) {
+        occlusionTasks.push({ cover: cover, res: res });
+      }
+    }
 
-      for (var d = 0; d < res.toDelete.length; d++) {
-        if (!res.toDelete[d].removed) {
-          res.toDelete[d].remove();
+    for (var ti = 0; ti < occlusionTasks.length; ti++) {
+      var task = occlusionTasks[ti];
+      var cv = task.cover;
+      var oc = task.res;
+
+      if (!opts.verifyPixels) {
+        for (var d = 0; d < oc.toDelete.length; d++) {
+          if (!oc.toDelete[d].removed) {
+            oc.toDelete[d].remove();
+            stats.imagesDeleted++;
+          }
+        }
+        if (oc.gapFix) {
+          saveAndApplyGapFix(oc.gapFix);
+          stats.gapFixed++;
+        }
+        continue;
+      }
+
+      figma.ui.postMessage({
+        type: 'progress',
+        text: '正在像素验真 (' + (ti + 1) + '/' + occlusionTasks.length + ')：' + cv.name
+      });
+
+      var beforeBytes = null;
+      try {
+        beforeBytes = await exportNodePng(cv);
+      } catch (expErr) {
+        beforeBytes = null;
+      }
+
+      if (!beforeBytes) {
+        for (var p0 = 0; p0 < oc.toDelete.length; p0++) {
+          recordPreserved(stats, cv.name, oc.toDelete[p0].name);
+        }
+        continue;
+      }
+
+      // Fast-path: hide all candidates (+ temporary gapFix) and compare once
+      for (var d1 = 0; d1 < oc.toDelete.length; d1++) {
+        if (!oc.toDelete[d1].removed) oc.toDelete[d1].visible = false;
+      }
+      var savedGap = oc.gapFix ? saveAndApplyGapFix(oc.gapFix) : null;
+
+      var batchMatch = false;
+      try {
+        var afterBytes = await exportNodePng(cv);
+        var cmp = await comparePngViaUI(beforeBytes, afterBytes);
+        batchMatch = isPixelMatch(cmp);
+      } catch (cmpErr) {
+        batchMatch = false;
+      }
+
+      if (batchMatch) {
+        for (var d2 = 0; d2 < oc.toDelete.length; d2++) {
+          if (!oc.toDelete[d2].removed) {
+            oc.toDelete[d2].remove();
+            stats.imagesDeleted++;
+          }
+        }
+        if (oc.gapFix) stats.gapFixed++;
+        stats.pixelVerifiedCovers++;
+        continue;
+      }
+
+      // Batch check had a pixel diff: roll back gapFix and visibility, then test one by one
+      restoreGapFix(savedGap);
+      for (var r1 = 0; r1 < oc.toDelete.length; r1++) {
+        if (!oc.toDelete[r1].removed) oc.toDelete[r1].visible = true;
+      }
+
+      if (oc.toDelete.length === 1 && !savedGap) {
+        recordPreserved(stats, cv.name, oc.toDelete[0].name);
+        continue;
+      }
+
+      var deletedAnyInFallback = false;
+      for (var k = 0; k < oc.toDelete.length; k++) {
+        var cand = oc.toDelete[k];
+        if (cand.removed) continue;
+        cand.visible = false;
+        var singleMatch = false;
+        try {
+          var afterSingle = await exportNodePng(cv);
+          var cmpSingle = await comparePngViaUI(beforeBytes, afterSingle);
+          singleMatch = isPixelMatch(cmpSingle);
+        } catch (singleErr) {
+          singleMatch = false;
+        }
+        if (singleMatch) {
+          cand.remove();
           stats.imagesDeleted++;
+          deletedAnyInFallback = true;
+        } else {
+          cand.visible = true;
+          recordPreserved(stats, cv.name, cand.name);
         }
       }
-
-      if (res.gapFix) {
-        for (var g = 0; g < res.gapFix.targets.length; g++) {
-          var node = res.gapFix.targets[g];
-          if (node.removed) continue;
-          node.x = node.x + res.gapFix.dx;
-          node.y = node.y + res.gapFix.dy;
-          node.resize(node.width + res.gapFix.dw, node.height + res.gapFix.dh);
-        }
-        stats.gapFixed++;
-      }
+      if (deletedAnyInFallback) stats.pixelVerifiedCovers++;
     }
   }
 
@@ -756,6 +936,7 @@ async function runExecute(opts) {
   figma.notify(
     '完成：删隐藏 ' + stats.hiddenDeleted +
     '，删底图 ' + stats.imagesDeleted +
+    (stats.imagesPreservedByVerify ? '（验真保留 ' + stats.imagesPreservedByVerify + '）' : '') +
     '，转矩形 ' + stats.emptyFramesConverted +
     '，转组 ' + stats.containerFramesConverted +
     '，对齐 ' + stats.alignedCount
@@ -780,6 +961,20 @@ figma.ui.onmessage = async function (msg) {
         isOpaque: Boolean(msg.isOpaque),
         width: msg.width || 0,
         height: msg.height || 0
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'compare-result') {
+    var cmpCb = pendingCompare[msg.id];
+    if (cmpCb) {
+      delete pendingCompare[msg.id];
+      cmpCb({
+        sameSize: Boolean(msg.sameSize),
+        maxDiff: typeof msg.maxDiff === 'number' ? msg.maxDiff : 255,
+        meanDiff: typeof msg.meanDiff === 'number' ? msg.meanDiff : 255,
+        changedPx: typeof msg.changedPx === 'number' ? msg.changedPx : -1
       });
     }
     return;

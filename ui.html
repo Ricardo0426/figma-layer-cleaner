@@ -190,6 +190,10 @@
         <input type="checkbox" id="opt-gap" checked />
         <span>自动补齐 &lt;1.5px 边缘缝隙（防露边）</span>
       </label>
+      <label class="check-row">
+        <input type="checkbox" id="opt-verify" checked />
+        <span>渲染像素验真（删除前对比画面，有差异自动保留）</span>
+      </label>
     </div>
 
     <label class="check-row">
@@ -245,6 +249,7 @@
   <div class="log" id="log-box">点击「预览统计」可先查看将处理的数量；执行后支持 Ctrl+Z 一键撤回。</div>
 
   <canvas id="alpha-canvas" style="display:none;"></canvas>
+  <canvas id="alpha-canvas-2" style="display:none;"></canvas>
 
   <script>
     const btnPreview = document.getElementById('btn-preview');
@@ -273,6 +278,7 @@
         deleteRedundantImages: document.getElementById('opt-images').checked,
         checkAlpha: document.getElementById('opt-alpha').checked,
         fixSubpixelGap: document.getElementById('opt-gap').checked,
+        verifyPixels: document.getElementById('opt-verify').checked,
         convertFrames: document.getElementById('opt-frames').checked,
         alignGrid: document.getElementById('opt-align').checked,
         columns: Number(document.getElementById('opt-cols').value) || 3,
@@ -319,6 +325,54 @@
       }
     }
 
+    async function comparePngBytes(beforeBytes, afterBytes) {
+      let b1 = null;
+      let b2 = null;
+      try {
+        b1 = await createImageBitmap(new Blob([beforeBytes]));
+        b2 = await createImageBitmap(new Blob([afterBytes]));
+        if (b1.width !== b2.width || b1.height !== b2.height || b1.width === 0 || b1.height === 0) {
+          return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 };
+        }
+        const w = b1.width;
+        const h = b1.height;
+        const c1 = document.getElementById('alpha-canvas');
+        const c2 = document.getElementById('alpha-canvas-2');
+        c1.width = w;
+        c1.height = h;
+        c2.width = w;
+        c2.height = h;
+        const ctx1 = c1.getContext('2d', { willReadFrequently: true });
+        const ctx2 = c2.getContext('2d', { willReadFrequently: true });
+        ctx1.clearRect(0, 0, w, h);
+        ctx2.clearRect(0, 0, w, h);
+        ctx1.drawImage(b1, 0, 0, w, h);
+        ctx2.drawImage(b2, 0, 0, w, h);
+        const d1 = ctx1.getImageData(0, 0, w, h).data;
+        const d2 = ctx2.getImageData(0, 0, w, h).data;
+        let maxDiff = 0;
+        let sumDiff = 0;
+        let changedPx = 0;
+        for (let i = 0; i < d1.length; i += 4) {
+          const dr = Math.abs(d1[i] - d2[i]);
+          const dg = Math.abs(d1[i + 1] - d2[i + 1]);
+          const db = Math.abs(d1[i + 2] - d2[i + 2]);
+          const da = Math.abs(d1[i + 3] - d2[i + 3]);
+          const pxMax = Math.max(dr, dg, db, da);
+          if (pxMax > maxDiff) maxDiff = pxMax;
+          if (pxMax > 4) changedPx++;
+          sumDiff += dr + dg + db + da;
+        }
+        const meanDiff = sumDiff / d1.length;
+        return { sameSize: true, maxDiff, meanDiff, changedPx };
+      } catch (e) {
+        return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 };
+      } finally {
+        if (b1 && typeof b1.close === 'function') b1.close();
+        if (b2 && typeof b2.close === 'function') b2.close();
+      }
+    }
+
     btnPreview.addEventListener('click', () => {
       setBusy(true);
       logBox.className = 'log';
@@ -356,6 +410,27 @@
         return;
       }
 
+      if (msg.type === 'progress') {
+        logBox.className = 'log';
+        logBox.textContent = msg.text || '正在处理...';
+        return;
+      }
+
+      if (msg.type === 'compare-png') {
+        const cmp = await comparePngBytes(msg.beforeBytes, msg.afterBytes);
+        parent.postMessage({
+          pluginMessage: {
+            type: 'compare-result',
+            id: msg.id,
+            sameSize: cmp.sameSize,
+            maxDiff: cmp.maxDiff,
+            meanDiff: cmp.meanDiff,
+            changedPx: cmp.changedPx
+          }
+        }, '*');
+        return;
+      }
+
       if (msg.type === 'result') {
         setBusy(false);
         const d = msg.data || {};
@@ -369,18 +444,24 @@
           logBox.textContent =
             `[预览统计 · 页面「${d.pageName}」，目标 ${d.targetCount} 项]\n` +
             `• 将删除隐藏图层：${d.hiddenCount} 个\n` +
-            `• 将删除被遮挡底图：${d.redundantImageCount} 张（边缘补齐 ${d.gapFixCount} 处）\n` +
+            `• 候选被遮挡底图：${d.redundantImageCount} 张（边缘补齐 ${d.gapFixCount} 处${d.verifyPixels ? '，执行时将逐组像素验真' : ''}）\n` +
             `• 空画框 → 矩形：${d.emptyFrameCount} 个\n` +
             `• 容器画框 → 组/蒙版组：${d.containerFrameCount} 个\n` +
             `• 参与网格对齐：${d.alignCount} 项`;
         } else {
-          logBox.textContent =
+          let text =
             `[执行完成 · 页面「${d.pageName}」（支持 Ctrl+Z 撤回）]\n` +
             `• 已删除隐藏图层：${d.hiddenDeleted} 个\n` +
-            `• 已删除多余底图：${d.imagesDeleted} 张（边缘补齐 ${d.gapFixed} 处）\n` +
+            `• 已删除多余底图：${d.imagesDeleted} 张（边缘补齐 ${d.gapFixed} 处` +
+            (d.pixelVerifiedCovers ? `，像素验真通过 ${d.pixelVerifiedCovers} 组` : '') + `）\n` +
+            (d.imagesPreservedByVerify > 0 ? `• 像素验真拦截保留：${d.imagesPreservedByVerify} 张\n` : '') +
             `• 空画框转矩形：${d.emptyFramesConverted} 个\n` +
             `• 容器画框转组：${d.containerFramesConverted} 个\n` +
             `• 网格对齐移动：${d.alignedCount} 项`;
+          if (Array.isArray(d.preservedDetails) && d.preservedDetails.length > 0) {
+            text += `\n保留明细：\n  - ` + d.preservedDetails.join('\n  - ');
+          }
+          logBox.textContent = text;
         }
       }
     };
