@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root {
+      --bg: var(--figma-color-bg, #ffffff);
+      --bg-secondary: var(--figma-color-bg-secondary, #f5f5f5);
+      --text: var(--figma-color-text, #1e1e1e);
+      --text-muted: var(--figma-color-text-secondary, #6e6e6e);
+      --border: var(--figma-color-border, #e5e5e5);
+      --brand: var(--figma-color-bg-brand, #0d99ff);
+      --brand-hover: var(--figma-color-bg-brand-hover, #007be5);
+      --brand-text: var(--figma-color-text-onbrand, #ffffff);
+      --danger: var(--figma-color-text-danger, #dc2626);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+    }
+
+    .section {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      font-weight: 600;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .seg-opt {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      cursor: pointer;
+      font-weight: 500;
+      user-select: none;
+    }
+    .seg-opt input { margin: 0; accent-color: var(--brand); }
+
+    .check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      margin-bottom: 7px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .check-row:last-child { margin-bottom: 0; }
+    .check-row input[type="checkbox"] {
+      margin-top: 2px;
+      accent-color: var(--brand);
+      cursor: pointer;
+    }
+
+    .sub-opts {
+      margin: 4px 0 8px 20px;
+      padding-left: 8px;
+      border-left: 2px solid var(--border);
+    }
+    .sub-opts.disabled {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+
+    .grid-inputs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    input[type="number"], select {
+      width: 100%;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1.4fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--bg);
+      color: var(--text);
+    }
+    button.primary {
+      background: var(--brand);
+      color: var(--brand-text);
+      border-color: var(--brand);
+    }
+    button.primary:hover { background: var(--brand-hover); }
+    button:disabled { opacity: 0.55; cursor: wait; }
+
+    .log {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--bg-secondary);
+      font-size: 11px;
+      min-height: 76px;
+      white-space: pre-line;
+      color: var(--text-muted);
+    }
+    .log.error { color: var(--danger); }
+    .log.active { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="section">
+    <div class="section-title">
+      <span>作用范围（仅限当前页面）</span>
+      <span id="status-badge">已选中 0 项</span>
+    </div>
+    <div class="segmented">
+      <label class="seg-opt">
+        <input type="radio" name="scope" value="selection" checked />
+        <span>仅选中图层</span>
+      </label>
+      <label class="seg-opt">
+        <input type="radio" name="scope" value="page" />
+        <span>当前页面</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-title"><span>清理与转换</span></div>
+    <label class="check-row">
+      <input type="checkbox" id="opt-hidden" checked />
+      <span>删除隐藏图层（含全隐藏包装组）</span>
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="opt-images" checked />
+      <span>删除底层被完全遮挡的多余图片</span>
+    </label>
+    <div class="sub-opts" id="sub-images">
+      <label class="check-row">
+        <input type="checkbox" id="opt-alpha" checked />
+        <span>PNG 透明通道校验（防误删抠图底图）</span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="opt-gap" checked />
+        <span>自动补齐 &lt;1.5px 边缘缝隙（防露边）</span>
+      </label>
+    </div>
+
+    <label class="check-row">
+      <input type="checkbox" id="opt-frames" checked />
+      <span>画框（Frame）转为矩形或蒙版组</span>
+    </label>
+  </div>
+
+  <div class="section">
+    <div class="section-title"><span>网格对齐</span></div>
+    <label class="check-row">
+      <input type="checkbox" id="opt-align" />
+      <span>按规则网格排列顶层封面</span>
+    </label>
+    <div class="sub-opts" id="sub-align">
+      <div class="grid-inputs">
+        <label class="field">
+          <span>列数</span>
+          <input type="number" id="opt-cols" value="3" min="1" max="20" />
+        </label>
+        <label class="field">
+          <span>横向间距</span>
+          <input type="number" id="opt-gapx" value="31" />
+        </label>
+        <label class="field">
+          <span>纵向间距</span>
+          <input type="number" id="opt-gapy" value="66" />
+        </label>
+      </div>
+      <div class="grid-inputs" style="grid-template-columns: 1fr 1fr; margin-top: 8px;">
+        <label class="field">
+          <span>排序方式</span>
+          <select id="opt-sort">
+            <option value="namePrefix" selected>按名称编号前缀</option>
+            <option value="position">按当前位置</option>
+          </select>
+        </label>
+        <label class="field" style="justify-content: flex-end;">
+          <span class="check-row" style="margin: 0 0 4px 0;">
+            <input type="checkbox" id="opt-skiptext" checked />
+            <span>跳过独立文字</span>
+          </span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="btn-preview" type="button">预览统计</button>
+    <button id="btn-run" type="button" class="primary">一键执行</button>
+  </div>
+
+  <div class="log" id="log-box">点击「预览统计」可先查看将处理的数量；执行后支持 Ctrl+Z 一键撤回。</div>
+
+  <canvas id="alpha-canvas" style="display:none;"></canvas>
+
+  <script>
+    const btnPreview = document.getElementById('btn-preview');
+    const btnRun = document.getElementById('btn-run');
+    const logBox = document.getElementById('log-box');
+    const badge = document.getElementById('status-badge');
+
+    const optImages = document.getElementById('opt-images');
+    const subImages = document.getElementById('sub-images');
+    const optAlign = document.getElementById('opt-align');
+    const subAlign = document.getElementById('sub-align');
+
+    function syncSubOptions() {
+      subImages.classList.toggle('disabled', !optImages.checked);
+      subAlign.classList.toggle('disabled', !optAlign.checked);
+    }
+    optImages.addEventListener('change', syncSubOptions);
+    optAlign.addEventListener('change', syncSubOptions);
+    syncSubOptions();
+
+    function getOptions() {
+      const scopeEl = document.querySelector('input[name="scope"]:checked');
+      return {
+        scope: scopeEl ? scopeEl.value : 'selection',
+        deleteHidden: document.getElementById('opt-hidden').checked,
+        deleteRedundantImages: document.getElementById('opt-images').checked,
+        checkAlpha: document.getElementById('opt-alpha').checked,
+        fixSubpixelGap: document.getElementById('opt-gap').checked,
+        convertFrames: document.getElementById('opt-frames').checked,
+        alignGrid: document.getElementById('opt-align').checked,
+        columns: Number(document.getElementById('opt-cols').value) || 3,
+        gapX: Number(document.getElementById('opt-gapx').value) || 0,
+        gapY: Number(document.getElementById('opt-gapy').value) || 0,
+        sortMode: document.getElementById('opt-sort').value,
+        skipText: document.getElementById('opt-skiptext').checked
+      };
+    }
+
+    function setBusy(busy) {
+      btnPreview.disabled = busy;
+      btnRun.disabled = busy;
+    }
+
+    async function inspectAlpha(bytes) {
+      try {
+        const blob = new Blob([bytes]);
+        const bitmap = await createImageBitmap(blob);
+        const w = bitmap.width;
+        const h = bitmap.height;
+        const maxSide = Math.max(w, h);
+        const scale = maxSide > 512 ? 512 / maxSide : 1;
+        const cw = Math.max(1, Math.round(w * scale));
+        const ch = Math.max(1, Math.round(h * scale));
+        const canvas = document.getElementById('alpha-canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.drawImage(bitmap, 0, 0, cw, ch);
+        if (typeof bitmap.close === 'function') bitmap.close();
+        const data = ctx.getImageData(0, 0, cw, ch).data;
+        let isOpaque = true;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] < 254) {
+            isOpaque = false;
+            break;
+          }
+        }
+        return { isOpaque, width: w, height: h };
+      } catch (e) {
+        return { isOpaque: false, width: 0, height: 0 };
+      }
+    }
+
+    btnPreview.addEventListener('click', () => {
+      setBusy(true);
+      logBox.className = 'log';
+      logBox.textContent = '正在扫描当前页面图层与图片透明通道...';
+      parent.postMessage({ pluginMessage: { type: 'preview', options: getOptions() } }, '*');
+    });
+
+    btnRun.addEventListener('click', () => {
+      setBusy(true);
+      logBox.className = 'log';
+      logBox.textContent = '正在执行清理、转换与对齐...';
+      parent.postMessage({ pluginMessage: { type: 'run', options: getOptions() } }, '*');
+    });
+
+    window.onmessage = async (event) => {
+      const msg = event.data && event.data.pluginMessage;
+      if (!msg) return;
+
+      if (msg.type === 'selection-info') {
+        badge.textContent = `当前页: ${msg.pageName} · 已选中 ${msg.count} 项`;
+        return;
+      }
+
+      if (msg.type === 'check-alpha') {
+        const res = await inspectAlpha(msg.bytes);
+        parent.postMessage({
+          pluginMessage: {
+            type: 'alpha-result',
+            id: msg.id,
+            isOpaque: res.isOpaque,
+            width: res.width,
+            height: res.height
+          }
+        }, '*');
+        return;
+      }
+
+      if (msg.type === 'result') {
+        setBusy(false);
+        const d = msg.data || {};
+        if (d.error) {
+          logBox.className = 'log error';
+          logBox.textContent = '错误：' + d.error;
+          return;
+        }
+        logBox.className = 'log active';
+        if (d.preview) {
+          logBox.textContent =
+            `[预览统计 · 页面「${d.pageName}」，目标 ${d.targetCount} 项]\n` +
+            `• 将删除隐藏图层：${d.hiddenCount} 个\n` +
+            `• 将删除被遮挡底图：${d.redundantImageCount} 张（边缘补齐 ${d.gapFixCount} 处）\n` +
+            `• 空画框 → 矩形：${d.emptyFrameCount} 个\n` +
+            `• 容器画框 → 组/蒙版组：${d.containerFrameCount} 个\n` +
+            `• 参与网格对齐：${d.alignCount} 项`;
+        } else {
+          logBox.textContent =
+            `[执行完成 · 页面「${d.pageName}」（支持 Ctrl+Z 撤回）]\n` +
+            `• 已删除隐藏图层：${d.hiddenDeleted} 个\n` +
+            `• 已删除多余底图：${d.imagesDeleted} 张（边缘补齐 ${d.gapFixed} 处）\n` +
+            `• 空画框转矩形：${d.emptyFramesConverted} 个\n` +
+            `• 容器画框转组：${d.containerFramesConverted} 个\n` +
+            `• 网格对齐移动：${d.alignedCount} 项`;
+        }
+      }
+    };
+
+    parent.postMessage({ pluginMessage: { type: 'ui-ready' } }, '*');
+  </script>
+</body>
+</html>
