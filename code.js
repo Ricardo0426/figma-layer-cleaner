@@ -1,5 +1,5 @@
 // 图层清理 - Figma Plugin (ES2019 compatible, no bundler needed)
-figma.showUI(__html__, { width: 340, height: 590, themeColors: true });
+figma.showUI(__html__, { width: 340, height: 630, themeColors: true });
 
 var alphaCache = {};
 var alphaSeq = 0;
@@ -144,6 +144,23 @@ function getBox(node) {
     width: typeof node.width === 'number' ? node.width : 0,
     height: typeof node.height === 'number' ? node.height : 0
   };
+}
+
+function getRenderBox(node) {
+  if (node && node.absoluteRenderBounds) {
+    return node.absoluteRenderBounds;
+  }
+  return getBox(node);
+}
+
+function boxesClose(a, b, tol) {
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.x - b.x) <= tol &&
+    Math.abs(a.y - b.y) <= tol &&
+    Math.abs(a.width - b.width) <= tol &&
+    Math.abs(a.height - b.height) <= tol
+  );
 }
 
 function boxCovers(outer, inner, tol) {
@@ -460,13 +477,41 @@ async function exportNodePng(node) {
   });
 }
 
+async function exportRegionPng(box, fallbackNode) {
+  if (box && box.width > 0 && box.height > 0 && typeof figma.createSlice === 'function') {
+    var slice = figma.createSlice();
+    try {
+      if (slice.parent !== figma.currentPage && typeof figma.currentPage.appendChild === 'function') {
+        figma.currentPage.appendChild(slice);
+      }
+      slice.x = box.x;
+      slice.y = box.y;
+      slice.resize(Math.max(1, box.width), Math.max(1, box.height));
+      var maxDim = Math.max(slice.width || 1, slice.height || 1);
+      var scale = maxDim > 1600 ? 1600 / maxDim : 1;
+      return await slice.exportAsync({
+        format: 'PNG',
+        constraint: { type: 'SCALE', value: scale }
+      });
+    } finally {
+      try {
+        if (!slice.removed) slice.remove();
+      } catch (eRm) {}
+    }
+  }
+  if (fallbackNode) {
+    return await exportNodePng(fallbackNode);
+  }
+  return null;
+}
+
 function comparePngViaUI(beforeBytes, afterBytes) {
   return new Promise(function (resolve) {
     var id = ++compareSeq;
     var timer = setTimeout(function () {
       if (pendingCompare[id]) {
         delete pendingCompare[id];
-        resolve({ sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 });
+        resolve({ sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 });
       }
     }, 15000);
     pendingCompare[id] = function (res) {
@@ -484,6 +529,18 @@ function comparePngViaUI(beforeBytes, afterBytes) {
 
 function isPixelMatch(cmp) {
   return Boolean(cmp && cmp.sameSize && cmp.maxDiff <= 4 && cmp.meanDiff <= 0.3);
+}
+
+function isWholePixelMatch(cmp) {
+  if (!cmp || !cmp.sameSize) return false;
+  if (cmp.maxDiff <= 6 && cmp.meanDiff <= 0.3) return true;
+  if (cmp.totalPx > 0) {
+    var allowedChanged = Math.max(8, Math.round(cmp.totalPx * 0.0002));
+    if (cmp.changedPx >= 0 && cmp.changedPx <= allowedChanged && cmp.maxDiff <= 24 && cmp.meanDiff <= 0.15) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // --- Occluded Bottom Image Detection ---
@@ -650,11 +707,121 @@ async function analyzeCoverOcclusion(cover, opts) {
   };
 }
 
+// --- Auto Layout Removal ---
+
+function hasAutoLayout(node) {
+  if (!node || node.removed) return false;
+  if (node.type !== 'FRAME' && node.type !== 'COMPONENT') return false;
+  return Boolean(node.layoutMode && node.layoutMode !== 'NONE');
+}
+
+function collectAutoLayoutNodesPreOrder(nodes, out) {
+  for (var i = 0; i < nodes.length; i++) {
+    var n = nodes[i];
+    if (!n || n.removed) continue;
+    if (hasAutoLayout(n)) {
+      out.push(n);
+    }
+    if (n.type !== 'INSTANCE' && Array.isArray(n.children)) {
+      collectAutoLayoutNodesPreOrder(n.children, out);
+    }
+  }
+}
+
+function removeAutoLayoutFromNode(node) {
+  if (!hasAutoLayout(node)) return false;
+  var origW = node.width;
+  var origH = node.height;
+  var reverseZ = Boolean(node.itemReverseZIndex);
+  var childSnaps = [];
+
+  if (Array.isArray(node.children)) {
+    for (var i = 0; i < node.children.length; i++) {
+      var ch = node.children[i];
+      childSnaps.push({
+        node: ch,
+        x: ch.x,
+        y: ch.y,
+        width: ch.width,
+        height: ch.height,
+        transform: cloneData(ch.relativeTransform)
+      });
+    }
+  }
+
+  try {
+    node.layoutMode = 'NONE';
+  } catch (eLayout) {
+    return false;
+  }
+
+  if (reverseZ && childSnaps.length > 1 && typeof node.insertChild === 'function') {
+    try {
+      for (var z = 0; z < childSnaps.length; z++) {
+        node.insertChild(0, childSnaps[z].node);
+      }
+    } catch (eZ) {}
+  }
+
+  try {
+    if (Math.abs(node.width - origW) > 0.01 || Math.abs(node.height - origH) > 0.01) {
+      if (typeof node.resizeWithoutConstraints === 'function') {
+        node.resizeWithoutConstraints(Math.max(0.01, origW), Math.max(0.01, origH));
+      } else if (typeof node.resize === 'function') {
+        node.resize(Math.max(0.01, origW), Math.max(0.01, origH));
+      }
+    }
+  } catch (eSize) {}
+
+  for (var j = 0; j < childSnaps.length; j++) {
+    var s = childSnaps[j];
+    var c = s.node;
+    if (!c || c.removed) continue;
+    try {
+      if (c.type !== 'GROUP' && (Math.abs(c.width - s.width) > 0.01 || Math.abs(c.height - s.height) > 0.01)) {
+        if (typeof c.resizeWithoutConstraints === 'function') {
+          c.resizeWithoutConstraints(Math.max(0.01, s.width), Math.max(0.01, s.height));
+        } else if (typeof c.resize === 'function') {
+          c.resize(Math.max(0.01, s.width), Math.max(0.01, s.height));
+        }
+      }
+      if (Math.abs(c.x - s.x) > 0.01 || Math.abs(c.y - s.y) > 0.01) {
+        c.relativeTransform = cloneData(s.transform);
+      }
+    } catch (eCh) {}
+  }
+
+  return true;
+}
+
+function subtreeHasChanges(node, opts, isRoot) {
+  if (!node || node.removed) return false;
+  if (opts.deleteHidden && !node.visible) return true;
+  if (node.type === 'INSTANCE') return false;
+  if (opts.removeAutoLayout && hasAutoLayout(node)) return true;
+  if (opts.convertFrames && node.type === 'FRAME') return true;
+  if (isRoot && opts.deleteRedundantImages && (node.type === 'GROUP' || node.type === 'FRAME') &&
+      Array.isArray(node.children) && node.children.length > 0) {
+    return true;
+  }
+  if (Array.isArray(node.children)) {
+    for (var i = 0; i < node.children.length; i++) {
+      if (subtreeHasChanges(node.children[i], opts, false)) return true;
+    }
+  }
+  return false;
+}
+
+function targetHasPotentialChanges(target, opts) {
+  return subtreeHasChanges(target, opts, true);
+}
+
 // --- Frame Conversion ---
 
 function collectFramesPostOrder(nodes, out) {
   for (var i = 0; i < nodes.length; i++) {
     var n = nodes[i];
+    if (!n || n.removed || n.type === 'INSTANCE') continue;
     if (Array.isArray(n.children)) {
       collectFramesPostOrder(n.children, out);
     }
@@ -952,6 +1119,15 @@ async function runPreview(opts) {
     }
   }
 
+  var autoLayoutCount = 0;
+  if (opts.removeAutoLayout) {
+    var alList = [];
+    collectAutoLayoutNodesPreOrder(targets, alList);
+    for (var a = 0; a < alList.length; a++) {
+      if (!hiddenSet[alList[a].id]) autoLayoutCount++;
+    }
+  }
+
   var emptyFrameCount = 0;
   var containerFrameCount = 0;
   if (opts.convertFrames) {
@@ -978,6 +1154,7 @@ async function runPreview(opts) {
     pageName: figma.currentPage.name,
     targetCount: targets.length,
     hiddenCount: hiddenList.length,
+    autoLayoutCount: autoLayoutCount,
     redundantImageCount: redundantImageCount,
     gapFixCount: gapFixCount,
     verifyPixels: Boolean(opts.verifyPixels),
@@ -1029,6 +1206,7 @@ async function runExecute(opts) {
     preview: false,
     pageName: figma.currentPage.name,
     hiddenDeleted: 0,
+    autoLayoutRemoved: 0,
     imagesDeleted: 0,
     imagesPreservedByVerify: 0,
     pixelVerifiedCovers: 0,
@@ -1036,182 +1214,357 @@ async function runExecute(opts) {
     gapFixed: 0,
     emptyFramesConverted: 0,
     containerFramesConverted: 0,
+    wholeVerifiedPassed: 0,
+    wholeVerifiedRolledBack: 0,
+    wholeRollbackDetails: [],
     alignedCount: 0
   };
 
-  // 1. Delete hidden layers
-  if (opts.deleteHidden) {
-    var hiddenList = [];
-    collectHiddenNodes(targets, hiddenList);
-    for (var h = 0; h < hiddenList.length; h++) {
-      if (!hiddenList[h].removed) {
-        hiddenList[h].remove();
-        stats.hiddenDeleted++;
-      }
-    }
-    targets = targets.filter(function (n) { return !n.removed; });
-  }
-
-  // 2. Delete occluded bottom images (+ optional pixel-diff verification & subpixel seam repair)
-  if (opts.deleteRedundantImages) {
-    var occlusionTasks = [];
-    for (var i = 0; i < targets.length; i++) {
-      var cover = targets[i];
-      if (cover.removed || (cover.type !== 'GROUP' && cover.type !== 'FRAME')) continue;
-      var res = await analyzeCoverOcclusion(cover, {
-        checkAlpha: opts.checkAlpha,
-        fixSubpixelGap: opts.fixSubpixelGap,
-        edgeTolerance: 1.5
-      });
-      if (res) {
-        occlusionTasks.push({ cover: cover, res: res });
-      }
+  // 0. Capture whole-image baselines & hidden backups BEFORE any mutations
+  var wholeSnapshots = [];
+  if (opts.verifyPixels) {
+    var verifyCandidates = [];
+    for (var vc = 0; vc < targets.length; vc++) {
+      var candTarget = targets[vc];
+      if (!candTarget || candTarget.removed) continue;
+      if (isAllHidden(candTarget)) continue;
+      if (!targetHasPotentialChanges(candTarget, opts)) continue;
+      verifyCandidates.push(candTarget);
     }
 
-    for (var ti = 0; ti < occlusionTasks.length; ti++) {
-      var task = occlusionTasks[ti];
-      var cv = task.cover;
-      var oc = task.res;
-
-      if (!opts.verifyPixels) {
-        for (var d = 0; d < oc.toDelete.length; d++) {
-          if (!oc.toDelete[d].removed) {
-            oc.toDelete[d].remove();
-            stats.imagesDeleted++;
-          }
-        }
-        if (oc.gapFix) {
-          saveAndApplyGapFix(oc.gapFix);
-          stats.gapFixed++;
-        }
-        continue;
-      }
-
+    var pendingBaselines = [];
+    for (var pb = 0; pb < verifyCandidates.length; pb++) {
+      var bt = verifyCandidates[pb];
       figma.ui.postMessage({
         type: 'progress',
-        text: '正在像素验真 (' + (ti + 1) + '/' + occlusionTasks.length + ')：' + cv.name
+        text: '正在截取整图基线 (' + (pb + 1) + '/' + verifyCandidates.length + ')：' + bt.name
       });
-
+      var beforeBox = cloneData(getRenderBox(bt));
       var beforeBytes = null;
       try {
-        beforeBytes = await exportNodePng(cv);
-      } catch (expErr) {
+        beforeBytes = await exportRegionPng(beforeBox, bt);
+      } catch (eExp) {
         beforeBytes = null;
       }
+      if (!beforeBytes) continue;
+      var origParent = bt.parent || figma.currentPage;
+      var origIdx = origParent && Array.isArray(origParent.children) ? origParent.children.indexOf(bt) : -1;
+      pendingBaselines.push({
+        origNode: bt,
+        origId: bt.id,
+        name: bt.name,
+        origParent: origParent,
+        origIdx: origIdx,
+        origVisible: Boolean(bt.visible),
+        origLocked: Boolean(bt.locked),
+        origTransform: cloneData(bt.relativeTransform),
+        beforeBox: beforeBox,
+        beforeBytes: beforeBytes
+      });
+    }
 
-      if (!beforeBytes) {
-        for (var p0 = 0; p0 < oc.toDelete.length; p0++) {
-          recordPreserved(stats, cv.name, oc.toDelete[p0].name);
-        }
-        continue;
-      }
-
-      // Fast-path: hide all candidates (+ temporary gapFix) and compare once
-      for (var d1 = 0; d1 < oc.toDelete.length; d1++) {
-        if (!oc.toDelete[d1].removed) oc.toDelete[d1].visible = false;
-      }
-      var savedGap = oc.gapFix ? saveAndApplyGapFix(oc.gapFix) : null;
-
-      var batchMatch = false;
+    for (var cl = 0; cl < pendingBaselines.length; cl++) {
+      var snapItem = pendingBaselines[cl];
+      var backup = null;
       try {
-        var afterBytes = await exportNodePng(cv);
-        var cmp = await comparePngViaUI(beforeBytes, afterBytes);
-        batchMatch = isPixelMatch(cmp);
-      } catch (cmpErr) {
-        batchMatch = false;
-      }
-
-      if (batchMatch) {
-        for (var d2 = 0; d2 < oc.toDelete.length; d2++) {
-          if (!oc.toDelete[d2].removed) {
-            oc.toDelete[d2].remove();
-            stats.imagesDeleted++;
+        if (typeof snapItem.origNode.clone === 'function') {
+          backup = snapItem.origNode.clone();
+          backup.visible = false;
+          if (typeof figma.currentPage.appendChild === 'function') {
+            figma.currentPage.appendChild(backup);
           }
         }
-        if (oc.gapFix) stats.gapFixed++;
-        stats.pixelVerifiedCovers++;
-        continue;
+      } catch (eClone) {
+        backup = null;
       }
-
-      // Batch check had a pixel diff: roll back gapFix and visibility, then test one by one
-      restoreGapFix(savedGap);
-      for (var r1 = 0; r1 < oc.toDelete.length; r1++) {
-        if (!oc.toDelete[r1].removed) oc.toDelete[r1].visible = true;
+      if (backup) {
+        snapItem.backup = backup;
+        wholeSnapshots.push(snapItem);
       }
-
-      if (oc.toDelete.length === 1 && !savedGap) {
-        recordPreserved(stats, cv.name, oc.toDelete[0].name);
-        continue;
-      }
-
-      var deletedAnyInFallback = false;
-      for (var k = 0; k < oc.toDelete.length; k++) {
-        var cand = oc.toDelete[k];
-        if (cand.removed) continue;
-        cand.visible = false;
-        var singleMatch = false;
-        try {
-          var afterSingle = await exportNodePng(cv);
-          var cmpSingle = await comparePngViaUI(beforeBytes, afterSingle);
-          singleMatch = isPixelMatch(cmpSingle);
-        } catch (singleErr) {
-          singleMatch = false;
-        }
-        if (singleMatch) {
-          cand.remove();
-          stats.imagesDeleted++;
-          deletedAnyInFallback = true;
-        } else {
-          cand.visible = true;
-          recordPreserved(stats, cv.name, cand.name);
-        }
-      }
-      if (deletedAnyInFallback) stats.pixelVerifiedCovers++;
     }
   }
 
-  // 3. Convert frames (post-order: empty -> rectangle, container -> group)
-  if (opts.convertFrames) {
-    var replacedTop = {};
-    var frames = [];
-    collectFramesPostOrder(targets, frames);
-    for (var f = 0; f < frames.length; f++) {
-      var fr = frames[f];
-      if (fr.removed) continue;
-      if (fr.children.length === 0) {
-        var rect = await convertEmptyFrameToRect(fr);
-        if (rect) {
-          replacedTop[fr.id] = rect;
-          stats.emptyFramesConverted++;
+  var replacedTop = {};
+
+  try {
+    // 1. Delete hidden layers
+    if (opts.deleteHidden) {
+      var hiddenList = [];
+      collectHiddenNodes(targets, hiddenList);
+      for (var h = 0; h < hiddenList.length; h++) {
+        if (!hiddenList[h].removed) {
+          hiddenList[h].remove();
+          stats.hiddenDeleted++;
         }
-      } else {
-        var grp = await convertContainerFrameToGroup(fr);
-        if (grp) {
-          replacedTop[fr.id] = grp;
-          stats.containerFramesConverted++;
+      }
+      targets = targets.filter(function (n) { return !n.removed; });
+    }
+
+    // 2. Remove all Auto Layout (top-down, preserving current coordinates & visual order)
+    if (opts.removeAutoLayout) {
+      var alNodes = [];
+      collectAutoLayoutNodesPreOrder(targets, alNodes);
+      for (var ai = 0; ai < alNodes.length; ai++) {
+        if (removeAutoLayoutFromNode(alNodes[ai])) {
+          stats.autoLayoutRemoved++;
         }
       }
     }
-    targets = targets.map(function (t) {
-      return replacedTop[t.id] ? replacedTop[t.id] : t;
-    }).filter(function (n) { return n && !n.removed; });
 
-    if (opts.scope === 'selection' && targets.length > 0) {
+    // 3. Delete occluded bottom images (+ cover-level region verification & subpixel seam repair)
+    if (opts.deleteRedundantImages) {
+      var occlusionTasks = [];
+      for (var i = 0; i < targets.length; i++) {
+        var cover = targets[i];
+        if (cover.removed || (cover.type !== 'GROUP' && cover.type !== 'FRAME')) continue;
+        var res = await analyzeCoverOcclusion(cover, {
+          checkAlpha: opts.checkAlpha,
+          fixSubpixelGap: opts.fixSubpixelGap,
+          edgeTolerance: 1.5
+        });
+        if (res) {
+          occlusionTasks.push({ cover: cover, res: res });
+        }
+      }
+
+      for (var ti = 0; ti < occlusionTasks.length; ti++) {
+        var task = occlusionTasks[ti];
+        var cv = task.cover;
+        var oc = task.res;
+
+        if (!opts.verifyPixels) {
+          for (var d = 0; d < oc.toDelete.length; d++) {
+            if (!oc.toDelete[d].removed) {
+              oc.toDelete[d].remove();
+              stats.imagesDeleted++;
+            }
+          }
+          if (oc.gapFix) {
+            saveAndApplyGapFix(oc.gapFix);
+            stats.gapFixed++;
+          }
+          continue;
+        }
+
+        figma.ui.postMessage({
+          type: 'progress',
+          text: '正在清理底图验真 (' + (ti + 1) + '/' + occlusionTasks.length + ')：' + cv.name
+        });
+
+        var cvBox = cloneData(getRenderBox(cv));
+        var cvBeforeBytes = null;
+        try {
+          cvBeforeBytes = await exportRegionPng(cvBox, cv);
+        } catch (expErr) {
+          cvBeforeBytes = null;
+        }
+
+        if (!cvBeforeBytes) {
+          for (var p0 = 0; p0 < oc.toDelete.length; p0++) {
+            recordPreserved(stats, cv.name, oc.toDelete[p0].name);
+          }
+          continue;
+        }
+
+        // Fast-path: hide all candidates (+ temporary gapFix) and compare once
+        for (var d1 = 0; d1 < oc.toDelete.length; d1++) {
+          if (!oc.toDelete[d1].removed) oc.toDelete[d1].visible = false;
+        }
+        var savedGap = oc.gapFix ? saveAndApplyGapFix(oc.gapFix) : null;
+
+        var batchMatch = false;
+        try {
+          var afterBytes = await exportRegionPng(cvBox, cv);
+          var cmp = await comparePngViaUI(cvBeforeBytes, afterBytes);
+          batchMatch = isPixelMatch(cmp);
+        } catch (cmpErr) {
+          batchMatch = false;
+        }
+
+        if (batchMatch) {
+          for (var d2 = 0; d2 < oc.toDelete.length; d2++) {
+            if (!oc.toDelete[d2].removed) {
+              oc.toDelete[d2].remove();
+              stats.imagesDeleted++;
+            }
+          }
+          if (oc.gapFix) stats.gapFixed++;
+          stats.pixelVerifiedCovers++;
+          continue;
+        }
+
+        // Batch check had a pixel diff: roll back gapFix and visibility, then test one by one
+        restoreGapFix(savedGap);
+        for (var r1 = 0; r1 < oc.toDelete.length; r1++) {
+          if (!oc.toDelete[r1].removed) oc.toDelete[r1].visible = true;
+        }
+
+        if (oc.toDelete.length === 1 && !savedGap) {
+          recordPreserved(stats, cv.name, oc.toDelete[0].name);
+          continue;
+        }
+
+        var deletedAnyInFallback = false;
+        for (var k = 0; k < oc.toDelete.length; k++) {
+          var cand = oc.toDelete[k];
+          if (cand.removed) continue;
+          cand.visible = false;
+          var singleMatch = false;
+          try {
+            var afterSingle = await exportRegionPng(cvBox, cv);
+            var cmpSingle = await comparePngViaUI(cvBeforeBytes, afterSingle);
+            singleMatch = isPixelMatch(cmpSingle);
+          } catch (singleErr) {
+            singleMatch = false;
+          }
+          if (singleMatch) {
+            cand.remove();
+            stats.imagesDeleted++;
+            deletedAnyInFallback = true;
+          } else {
+            cand.visible = true;
+            recordPreserved(stats, cv.name, cand.name);
+          }
+        }
+        if (deletedAnyInFallback) stats.pixelVerifiedCovers++;
+      }
+    }
+
+    // 4. Convert frames (post-order: empty -> rectangle, container -> group)
+    if (opts.convertFrames) {
+      var frames = [];
+      collectFramesPostOrder(targets, frames);
+      for (var f = 0; f < frames.length; f++) {
+        var fr = frames[f];
+        if (fr.removed) continue;
+        if (fr.children.length === 0) {
+          var rect = await convertEmptyFrameToRect(fr);
+          if (rect) {
+            replacedTop[fr.id] = rect;
+            stats.emptyFramesConverted++;
+          }
+        } else {
+          var grp = await convertContainerFrameToGroup(fr);
+          if (grp) {
+            replacedTop[fr.id] = grp;
+            stats.containerFramesConverted++;
+          }
+        }
+      }
+      targets = targets.map(function (t) {
+        return replacedTop[t.id] ? replacedTop[t.id] : t;
+      }).filter(function (n) { return n && !n.removed; });
+    }
+
+    // 4.5 Whole-image verification (including title text, strokes, effects, masks) & auto-rollback
+    if (opts.verifyPixels && wholeSnapshots.length > 0) {
+      for (var ws = 0; ws < wholeSnapshots.length; ws++) {
+        var snap = wholeSnapshots[ws];
+        var currNode = replacedTop[snap.origId] || snap.origNode;
+        figma.ui.postMessage({
+          type: 'progress',
+          text: '正在整图验真 (' + (ws + 1) + '/' + wholeSnapshots.length + ')：' + snap.name
+        });
+
+        var verifyOk = false;
+        var failReason = '';
+
+        if (!currNode || currNode.removed) {
+          failReason = '图层丢失';
+        } else {
+          var afterBox = getRenderBox(currNode);
+          if (!boxesClose(snap.beforeBox, afterBox, 2)) {
+            failReason = '尺寸或位置变化';
+          } else {
+            try {
+              var wholeAfter = await exportRegionPng(snap.beforeBox, currNode);
+              var wholeCmp = await comparePngViaUI(snap.beforeBytes, wholeAfter);
+              if (isWholePixelMatch(wholeCmp)) {
+                verifyOk = true;
+              } else {
+                failReason = wholeCmp && wholeCmp.sameSize
+                  ? '画面像素差异 (maxDiff=' + wholeCmp.maxDiff + ')'
+                  : '导出/尺寸对比失败';
+              }
+            } catch (eWhole) {
+              failReason = '导出/对比失败';
+            }
+          }
+        }
+
+        if (verifyOk) {
+          if (snap.backup && !snap.backup.removed) {
+            snap.backup.remove();
+          }
+          stats.wholeVerifiedPassed++;
+        } else {
+          var restoredParent = snap.origParent && !snap.origParent.removed ? snap.origParent : figma.currentPage;
+          var insertAt = -1;
+          if (currNode && !currNode.removed && currNode.parent === restoredParent) {
+            insertAt = restoredParent.children.indexOf(currNode);
+          }
+          if (insertAt < 0 && typeof snap.origIdx === 'number' && snap.origIdx >= 0) {
+            insertAt = Math.min(snap.origIdx, restoredParent.children.length);
+          }
+          if (currNode && !currNode.removed) {
+            currNode.remove();
+          }
+          if (snap.backup && !snap.backup.removed) {
+            if (insertAt >= 0 && typeof restoredParent.insertChild === 'function') {
+              restoredParent.insertChild(insertAt, snap.backup);
+            } else if (typeof restoredParent.appendChild === 'function') {
+              restoredParent.appendChild(snap.backup);
+            }
+            try {
+              snap.backup.relativeTransform = cloneData(snap.origTransform);
+            } catch (eRt) {}
+            snap.backup.visible = snap.origVisible;
+            snap.backup.locked = snap.origLocked;
+          }
+          for (var ti2 = 0; ti2 < targets.length; ti2++) {
+            if (targets[ti2] === currNode || targets[ti2].id === snap.origId) {
+              targets[ti2] = snap.backup;
+            }
+          }
+          if (targets.indexOf(snap.backup) === -1 && snap.backup && !snap.backup.removed) {
+            targets.push(snap.backup);
+          }
+          stats.wholeVerifiedRolledBack++;
+          if (stats.wholeRollbackDetails.length < 10) {
+            stats.wholeRollbackDetails.push(snap.name + '：' + failReason);
+          }
+        }
+      }
+      targets = targets.filter(function (n) { return n && !n.removed; });
+    }
+
+    if (opts.scope === 'selection' && targets.length > 0 && (opts.convertFrames || stats.wholeVerifiedRolledBack > 0)) {
       figma.currentPage.selection = targets;
     }
+  } finally {
+    for (var clEnd = 0; clEnd < wholeSnapshots.length; clEnd++) {
+      var bk = wholeSnapshots[clEnd].backup;
+      if (bk && !bk.removed && !bk.visible && bk.parent === figma.currentPage) {
+        try {
+          bk.remove();
+        } catch (eClean) {}
+      }
+    }
   }
 
-  // 4. Grid alignment
+  // 5. Grid alignment
   if (opts.alignGrid) {
     stats.alignedCount = alignToGrid(targets, opts);
   }
 
   figma.notify(
     '完成：删隐藏 ' + stats.hiddenDeleted +
+    '，去自动布局 ' + stats.autoLayoutRemoved +
     '，删底图 ' + stats.imagesDeleted +
-    (stats.imagesPreservedByVerify ? '（验真保留 ' + stats.imagesPreservedByVerify + '）' : '') +
+    (stats.imagesPreservedByVerify ? '（保留 ' + stats.imagesPreservedByVerify + '）' : '') +
     '，转矩形 ' + stats.emptyFramesConverted +
     '，转组 ' + stats.containerFramesConverted +
+    (opts.verifyPixels ? '，整图验真 ' + stats.wholeVerifiedPassed + ' 通过' + (stats.wholeVerifiedRolledBack ? '/' + stats.wholeVerifiedRolledBack + ' 回滚' : '') : '') +
     '，对齐 ' + stats.alignedCount
   );
 
@@ -1247,7 +1600,8 @@ figma.ui.onmessage = async function (msg) {
         sameSize: Boolean(msg.sameSize),
         maxDiff: typeof msg.maxDiff === 'number' ? msg.maxDiff : 255,
         meanDiff: typeof msg.meanDiff === 'number' ? msg.meanDiff : 255,
-        changedPx: typeof msg.changedPx === 'number' ? msg.changedPx : -1
+        changedPx: typeof msg.changedPx === 'number' ? msg.changedPx : -1,
+        totalPx: typeof msg.totalPx === 'number' ? msg.totalPx : 0
       });
     }
     return;

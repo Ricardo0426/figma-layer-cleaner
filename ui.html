@@ -178,6 +178,11 @@
     </label>
 
     <label class="check-row">
+      <input type="checkbox" id="opt-autolayout" checked />
+      <span>去除所有自动布局（保持图层当前位置不变）</span>
+    </label>
+
+    <label class="check-row">
       <input type="checkbox" id="opt-images" checked />
       <span>删除底层被完全遮挡的多余图片</span>
     </label>
@@ -190,15 +195,16 @@
         <input type="checkbox" id="opt-gap" checked />
         <span>自动补齐 &lt;1.5px 边缘缝隙（防露边）</span>
       </label>
-      <label class="check-row">
-        <input type="checkbox" id="opt-verify" checked />
-        <span>渲染像素验真（删除前对比画面，有差异自动保留）</span>
-      </label>
     </div>
 
     <label class="check-row">
       <input type="checkbox" id="opt-frames" checked />
       <span>画框（Frame）转为矩形或蒙版组</span>
+    </label>
+
+    <label class="check-row">
+      <input type="checkbox" id="opt-verify" checked />
+      <span>整图渲染像素验真（含标题文字/描边/效果，有差异自动回滚）</span>
     </label>
   </div>
 
@@ -275,6 +281,7 @@
       return {
         scope: scopeEl ? scopeEl.value : 'selection',
         deleteHidden: document.getElementById('opt-hidden').checked,
+        removeAutoLayout: document.getElementById('opt-autolayout').checked,
         deleteRedundantImages: document.getElementById('opt-images').checked,
         checkAlpha: document.getElementById('opt-alpha').checked,
         fixSubpixelGap: document.getElementById('opt-gap').checked,
@@ -332,7 +339,7 @@
         b1 = await createImageBitmap(new Blob([beforeBytes]));
         b2 = await createImageBitmap(new Blob([afterBytes]));
         if (b1.width !== b2.width || b1.height !== b2.height || b1.width === 0 || b1.height === 0) {
-          return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 };
+          return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 };
         }
         const w = b1.width;
         const h = b1.height;
@@ -364,9 +371,9 @@
           sumDiff += dr + dg + db + da;
         }
         const meanDiff = sumDiff / d1.length;
-        return { sameSize: true, maxDiff, meanDiff, changedPx };
+        return { sameSize: true, maxDiff, meanDiff, changedPx, totalPx: w * h };
       } catch (e) {
-        return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1 };
+        return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 };
       } finally {
         if (b1 && typeof b1.close === 'function') b1.close();
         if (b2 && typeof b2.close === 'function') b2.close();
@@ -425,7 +432,8 @@
             sameSize: cmp.sameSize,
             maxDiff: cmp.maxDiff,
             meanDiff: cmp.meanDiff,
-            changedPx: cmp.changedPx
+            changedPx: cmp.changedPx,
+            totalPx: cmp.totalPx
           }
         }, '*');
         return;
@@ -444,22 +452,31 @@
           logBox.textContent =
             `[预览统计 · 页面「${d.pageName}」，目标 ${d.targetCount} 项]\n` +
             `• 将删除隐藏图层：${d.hiddenCount} 个\n` +
-            `• 候选被遮挡底图：${d.redundantImageCount} 张（边缘补齐 ${d.gapFixCount} 处${d.verifyPixels ? '，执行时将逐组像素验真' : ''}）\n` +
+            `• 将去除自动布局：${d.autoLayoutCount || 0} 个\n` +
+            `• 候选被遮挡底图：${d.redundantImageCount} 张（边缘补齐 ${d.gapFixCount} 处）\n` +
             `• 空画框 → 矩形：${d.emptyFrameCount} 个\n` +
             `• 容器画框 → 组/蒙版组：${d.containerFrameCount} 个\n` +
+            `• 整图渲染像素验真：${d.verifyPixels ? '开启（含文字/描边/效果）' : '关闭'}\n` +
             `• 参与网格对齐：${d.alignCount} 项`;
         } else {
           let text =
             `[执行完成 · 页面「${d.pageName}」（支持 Ctrl+Z 撤回）]\n` +
             `• 已删除隐藏图层：${d.hiddenDeleted} 个\n` +
+            `• 已去除自动布局：${d.autoLayoutRemoved || 0} 个\n` +
             `• 已删除多余底图：${d.imagesDeleted} 张（边缘补齐 ${d.gapFixed} 处` +
-            (d.pixelVerifiedCovers ? `，像素验真通过 ${d.pixelVerifiedCovers} 组` : '') + `）\n` +
-            (d.imagesPreservedByVerify > 0 ? `• 像素验真拦截保留：${d.imagesPreservedByVerify} 张\n` : '') +
+            (d.pixelVerifiedCovers ? `，底图验真通过 ${d.pixelVerifiedCovers} 组` : '') + `）\n` +
+            (d.imagesPreservedByVerify > 0 ? `• 底图验真拦截保留：${d.imagesPreservedByVerify} 张\n` : '') +
             `• 空画框转矩形：${d.emptyFramesConverted} 个\n` +
             `• 容器画框转组：${d.containerFramesConverted} 个\n` +
+            ((d.wholeVerifiedPassed > 0 || d.wholeVerifiedRolledBack > 0)
+              ? `• 整图像素验真：通过 ${d.wholeVerifiedPassed} 组，差异回滚 ${d.wholeVerifiedRolledBack} 组\n`
+              : '') +
             `• 网格对齐移动：${d.alignedCount} 项`;
           if (Array.isArray(d.preservedDetails) && d.preservedDetails.length > 0) {
-            text += `\n保留明细：\n  - ` + d.preservedDetails.join('\n  - ');
+            text += `\n底图保留明细：\n  - ` + d.preservedDetails.join('\n  - ');
+          }
+          if (Array.isArray(d.wholeRollbackDetails) && d.wholeRollbackDetails.length > 0) {
+            text += `\n整图验真回滚明细：\n  - ` + d.wholeRollbackDetails.join('\n  - ');
           }
           logBox.textContent = text;
         }
