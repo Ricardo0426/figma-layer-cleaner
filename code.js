@@ -31,6 +31,109 @@ function cloneData(val) {
   return out;
 }
 
+function cloneWithoutBoundVars(val) {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(cloneWithoutBoundVars);
+  var out = {};
+  var keys = Object.keys(val);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (k === 'boundVariables') continue;
+    if (val[k] === undefined) continue;
+    out[k] = cloneWithoutBoundVars(val[k]);
+  }
+  return out;
+}
+
+function sanitizePaints(paints) {
+  if (!Array.isArray(paints)) return [];
+  return paints.map(cloneWithoutBoundVars);
+}
+
+function sanitizeEffects(effects) {
+  if (!Array.isArray(effects)) return [];
+  return effects.map(cloneWithoutBoundVars);
+}
+
+async function preparePaints(paints) {
+  var clean = sanitizePaints(paints);
+  var hasVarsApi =
+    typeof figma !== 'undefined' &&
+    figma.variables &&
+    typeof figma.variables.getVariableByIdAsync === 'function' &&
+    typeof figma.variables.setBoundVariableForPaint === 'function';
+  if (!hasVarsApi || !Array.isArray(paints)) return clean;
+
+  for (var i = 0; i < paints.length; i++) {
+    var srcPaint = paints[i];
+    var bv = srcPaint && srcPaint.boundVariables;
+    if (!bv || typeof bv !== 'object') continue;
+    var fields = Object.keys(bv);
+    for (var j = 0; j < fields.length; j++) {
+      var field = fields[j];
+      var alias = bv[field];
+      if (!alias || !alias.id) continue;
+      try {
+        var variable = await figma.variables.getVariableByIdAsync(alias.id);
+        if (variable) {
+          clean[i] = figma.variables.setBoundVariableForPaint(clean[i], field, variable);
+        }
+      } catch (e) {}
+    }
+  }
+  return clean;
+}
+
+async function prepareEffects(effects) {
+  var clean = sanitizeEffects(effects);
+  var hasVarsApi =
+    typeof figma !== 'undefined' &&
+    figma.variables &&
+    typeof figma.variables.getVariableByIdAsync === 'function' &&
+    typeof figma.variables.setBoundVariableForEffect === 'function';
+  if (!hasVarsApi || !Array.isArray(effects)) return clean;
+
+  for (var i = 0; i < effects.length; i++) {
+    var srcEff = effects[i];
+    var bv = srcEff && srcEff.boundVariables;
+    if (!bv || typeof bv !== 'object') continue;
+    var fields = Object.keys(bv);
+    for (var j = 0; j < fields.length; j++) {
+      var field = fields[j];
+      var alias = bv[field];
+      if (!alias || !alias.id) continue;
+      try {
+        var variable = await figma.variables.getVariableByIdAsync(alias.id);
+        if (variable) {
+          clean[i] = figma.variables.setBoundVariableForEffect(clean[i], field, variable);
+        }
+      } catch (e) {}
+    }
+  }
+  return clean;
+}
+
+async function copyNodeBoundVariables(src, dst, fields) {
+  if (!src || !dst || !src.boundVariables || typeof dst.setBoundVariable !== 'function') return;
+  var hasVarsApi =
+    typeof figma !== 'undefined' &&
+    figma.variables &&
+    typeof figma.variables.getVariableByIdAsync === 'function';
+  if (!hasVarsApi) return;
+
+  for (var i = 0; i < fields.length; i++) {
+    var field = fields[i];
+    var alias = src.boundVariables[field];
+    if (!alias || Array.isArray(alias) || !alias.id) continue;
+    try {
+      var variable = await figma.variables.getVariableByIdAsync(alias.id);
+      if (variable) {
+        dst.setBoundVariable(field, variable);
+      }
+    } catch (e) {}
+  }
+}
+
 function getBox(node) {
   if (node && node.absoluteBoundingBox) {
     return node.absoluteBoundingBox;
@@ -105,36 +208,160 @@ function copyCornerRadius(src, dst) {
   } catch (e) {}
 }
 
-function copyVisualProps(src, dst) {
+async function copyFillProps(src, dst) {
+  if (src.fills !== figma.mixed && Array.isArray(src.fills)) {
+    var preparedFills = await preparePaints(src.fills);
+    try {
+      dst.fills = preparedFills;
+    } catch (e1) {
+      try {
+        if (typeof dst.setFillsAsync === 'function') {
+          await dst.setFillsAsync(preparedFills);
+        } else {
+          dst.fills = sanitizePaints(src.fills);
+        }
+      } catch (e2) {
+        try {
+          dst.fills = sanitizePaints(src.fills);
+        } catch (e3) {}
+      }
+    }
+  }
+  if (src.fillStyleId && src.fillStyleId !== figma.mixed && typeof src.fillStyleId === 'string') {
+    try {
+      if (typeof dst.setFillStyleIdAsync === 'function') {
+        await dst.setFillStyleIdAsync(src.fillStyleId);
+      } else {
+        dst.fillStyleId = src.fillStyleId;
+      }
+    } catch (e4) {}
+  }
+}
+
+async function copyStrokeProps(src, dst) {
+  if (Array.isArray(src.strokes)) {
+    var preparedStrokes = await preparePaints(src.strokes);
+    try {
+      dst.strokes = preparedStrokes;
+    } catch (e1) {
+      try {
+        if (typeof dst.setStrokesAsync === 'function') {
+          await dst.setStrokesAsync(preparedStrokes);
+        } else {
+          dst.strokes = sanitizePaints(src.strokes);
+        }
+      } catch (e2) {
+        try {
+          dst.strokes = sanitizePaints(src.strokes);
+        } catch (e3) {}
+      }
+    }
+  }
+  if (src.strokeStyleId && src.strokeStyleId !== figma.mixed && typeof src.strokeStyleId === 'string') {
+    try {
+      if (typeof dst.setStrokeStyleIdAsync === 'function') {
+        await dst.setStrokeStyleIdAsync(src.strokeStyleId);
+      } else {
+        dst.strokeStyleId = src.strokeStyleId;
+      }
+    } catch (e4) {}
+  }
+  try {
+    if (src.strokeWeight === figma.mixed) {
+      if (typeof src.strokeTopWeight === 'number') dst.strokeTopWeight = src.strokeTopWeight;
+      if (typeof src.strokeRightWeight === 'number') dst.strokeRightWeight = src.strokeRightWeight;
+      if (typeof src.strokeBottomWeight === 'number') dst.strokeBottomWeight = src.strokeBottomWeight;
+      if (typeof src.strokeLeftWeight === 'number') dst.strokeLeftWeight = src.strokeLeftWeight;
+    } else if (typeof src.strokeWeight === 'number') {
+      dst.strokeWeight = src.strokeWeight;
+    }
+  } catch (eW) {}
+  try {
+    if (src.strokeAlign && src.strokeAlign !== figma.mixed) dst.strokeAlign = src.strokeAlign;
+  } catch (eA) {}
+  try {
+    if (src.strokeJoin && src.strokeJoin !== figma.mixed) dst.strokeJoin = src.strokeJoin;
+  } catch (eJ) {}
+  try {
+    if (src.strokeCap && src.strokeCap !== figma.mixed) dst.strokeCap = src.strokeCap;
+  } catch (eCap) {}
+  try {
+    if (typeof src.strokeMiterLimit === 'number') dst.strokeMiterLimit = src.strokeMiterLimit;
+  } catch (eM) {}
+  try {
+    if (Array.isArray(src.dashPattern)) dst.dashPattern = src.dashPattern.slice();
+  } catch (eD) {}
+  await copyNodeBoundVariables(src, dst, [
+    'strokeWeight',
+    'strokeTopWeight',
+    'strokeRightWeight',
+    'strokeBottomWeight',
+    'strokeLeftWeight'
+  ]);
+}
+
+async function copyEffectProps(src, dst) {
+  if (Array.isArray(src.effects)) {
+    var preparedEffects = await prepareEffects(src.effects);
+    try {
+      dst.effects = preparedEffects;
+    } catch (e1) {
+      var cleanEffects = sanitizeEffects(src.effects);
+      var accepted = [];
+      for (var i = 0; i < preparedEffects.length; i++) {
+        try {
+          var candPrepared = accepted.concat([preparedEffects[i]]);
+          dst.effects = candPrepared;
+          accepted = candPrepared;
+        } catch (e2) {
+          try {
+            var candClean = accepted.concat([cleanEffects[i]]);
+            dst.effects = candClean;
+            accepted = candClean;
+          } catch (e3) {}
+        }
+      }
+      if (accepted.length === 0) {
+        try {
+          dst.effects = cleanEffects;
+        } catch (e4) {}
+      }
+    }
+  }
+  if (src.effectStyleId && src.effectStyleId !== figma.mixed && typeof src.effectStyleId === 'string') {
+    try {
+      if (typeof dst.setEffectStyleIdAsync === 'function') {
+        await dst.setEffectStyleIdAsync(src.effectStyleId);
+      } else {
+        dst.effectStyleId = src.effectStyleId;
+      }
+    } catch (e5) {}
+  }
+}
+
+async function copyVisualProps(src, dst) {
   dst.name = src.name;
   dst.visible = src.visible;
-  dst.locked = src.locked;
   if (typeof src.opacity === 'number') dst.opacity = src.opacity;
   if (src.blendMode) dst.blendMode = src.blendMode;
-  if (src.fills !== figma.mixed && Array.isArray(src.fills)) {
-    dst.fills = cloneData(src.fills);
-  }
-  if (Array.isArray(src.strokes)) {
-    dst.strokes = cloneData(src.strokes);
-  }
-  if (src.strokeWeight === figma.mixed) {
-    if (typeof src.strokeTopWeight === 'number') dst.strokeTopWeight = src.strokeTopWeight;
-    if (typeof src.strokeRightWeight === 'number') dst.strokeRightWeight = src.strokeRightWeight;
-    if (typeof src.strokeBottomWeight === 'number') dst.strokeBottomWeight = src.strokeBottomWeight;
-    if (typeof src.strokeLeftWeight === 'number') dst.strokeLeftWeight = src.strokeLeftWeight;
-  } else if (typeof src.strokeWeight === 'number') {
-    dst.strokeWeight = src.strokeWeight;
-  }
-  if (src.strokeAlign) dst.strokeAlign = src.strokeAlign;
-  if (src.strokeJoin) dst.strokeJoin = src.strokeJoin;
-  if (Array.isArray(src.dashPattern)) dst.dashPattern = src.dashPattern.slice();
-  if (Array.isArray(src.effects)) dst.effects = cloneData(src.effects);
-  if (src.constraints) dst.constraints = cloneData(src.constraints);
+  await copyFillProps(src, dst);
+  await copyStrokeProps(src, dst);
+  await copyEffectProps(src, dst);
+  try {
+    if (src.constraints) dst.constraints = cloneData(src.constraints);
+  } catch (eC) {}
   copyCornerRadius(src, dst);
   if (src.isMask) {
     dst.isMask = true;
     if (src.maskType) dst.maskType = src.maskType;
   }
+  await copyNodeBoundVariables(src, dst, [
+    'opacity',
+    'topLeftRadius',
+    'topRightRadius',
+    'bottomLeftRadius',
+    'bottomRightRadius'
+  ]);
 }
 
 // --- Scope & Hidden Inspection ---
@@ -476,15 +703,37 @@ async function frameNeedsBgLayer(frame) {
   return true;
 }
 
-function convertEmptyFrameToRect(frame) {
+function hasVisibleStrokes(node) {
+  if (!node || !Array.isArray(node.strokes) || node.strokes.length === 0) return false;
+  var hasVis = false;
+  for (var i = 0; i < node.strokes.length; i++) {
+    if (node.strokes[i] && node.strokes[i].visible !== false) {
+      hasVis = true;
+      break;
+    }
+  }
+  if (!hasVis) return false;
+  if (node.strokeWeight === figma.mixed) {
+    return (
+      (node.strokeTopWeight || 0) > 0 ||
+      (node.strokeRightWeight || 0) > 0 ||
+      (node.strokeBottomWeight || 0) > 0 ||
+      (node.strokeLeftWeight || 0) > 0
+    );
+  }
+  return typeof node.strokeWeight === 'number' && node.strokeWeight > 0;
+}
+
+async function convertEmptyFrameToRect(frame) {
   var parent = frame.parent;
   if (!parent) return null;
   var idx = parent.children.indexOf(frame);
   var rect = figma.createRectangle();
   parent.insertChild(idx, rect);
-  copyVisualProps(frame, rect);
   rect.resize(Math.max(0.01, frame.width), Math.max(0.01, frame.height));
+  await copyVisualProps(frame, rect);
   rect.relativeTransform = cloneData(frame.relativeTransform);
+  rect.locked = frame.locked;
   frame.remove();
   return rect;
 }
@@ -501,6 +750,7 @@ async function convertContainerFrameToGroup(frame) {
     childrenOverflowFrame(frame)
   );
   var needsBg = await frameNeedsBgLayer(frame);
+  var needsStroke = hasVisibleStrokes(frame);
 
   if (needsBg) {
     var bg = figma.createRectangle();
@@ -508,9 +758,7 @@ async function convertContainerFrameToGroup(frame) {
     bg.resize(Math.max(0.01, frame.width), Math.max(0.01, frame.height));
     bg.x = 0;
     bg.y = 0;
-    if (frame.fills !== figma.mixed && Array.isArray(frame.fills)) {
-      bg.fills = cloneData(frame.fills);
-    }
+    await copyFillProps(frame, bg);
     copyCornerRadius(frame, bg);
     frame.insertChild(0, bg);
   }
@@ -528,14 +776,38 @@ async function convertContainerFrameToGroup(frame) {
     frame.insertChild(0, mask);
   }
 
-  var kids = frame.children.slice();
-  var group = figma.group(kids, frame);
+  var group;
+  if (needsStroke) {
+    var border = figma.createRectangle();
+    border.name = 'Border';
+    border.resize(Math.max(0.01, frame.width), Math.max(0.01, frame.height));
+    border.x = 0;
+    border.y = 0;
+    border.fills = [];
+    copyCornerRadius(frame, border);
+    await copyStrokeProps(frame, border);
+
+    if (needsMask && (frame.strokeAlign === 'OUTSIDE' || frame.strokeAlign === 'CENTER')) {
+      var clipKids = frame.children.slice();
+      var clipGroup = figma.group(clipKids, frame);
+      clipGroup.name = 'Content';
+      frame.insertChild(frame.children.length, border);
+      group = figma.group([clipGroup, border], frame);
+    } else {
+      frame.insertChild(frame.children.length, border);
+      group = figma.group(frame.children.slice(), frame);
+    }
+  } else {
+    var kids = frame.children.slice();
+    group = figma.group(kids, frame);
+  }
+
   group.name = frame.name;
   group.visible = frame.visible;
-  group.locked = frame.locked;
   if (typeof frame.opacity === 'number') group.opacity = frame.opacity;
   if (frame.blendMode) group.blendMode = frame.blendMode;
-  if (Array.isArray(frame.effects)) group.effects = cloneData(frame.effects);
+  await copyEffectProps(frame, group);
+  await copyNodeBoundVariables(frame, group, ['opacity']);
 
   var gX = group.x;
   var gY = group.y;
@@ -550,6 +822,7 @@ async function convertContainerFrameToGroup(frame) {
     group.relativeTransform = multiplyTransform(fT, gT);
   }
 
+  group.locked = frame.locked;
   frame.remove();
   return group;
 }
@@ -906,7 +1179,7 @@ async function runExecute(opts) {
       var fr = frames[f];
       if (fr.removed) continue;
       if (fr.children.length === 0) {
-        var rect = convertEmptyFrameToRect(fr);
+        var rect = await convertEmptyFrameToRect(fr);
         if (rect) {
           replacedTop[fr.id] = rect;
           stats.emptyFramesConverted++;
