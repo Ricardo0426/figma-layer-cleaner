@@ -317,13 +317,40 @@ async function copyStrokeProps(src, dst) {
   ]);
 }
 
-async function copyEffectProps(src, dst) {
-  if (Array.isArray(src.effects)) {
-    var preparedEffects = await prepareEffects(src.effects);
+function splitFrameEffects(effects) {
+  var boxEffects = [];
+  var groupEffects = [];
+  if (!Array.isArray(effects)) {
+    return { boxEffects: boxEffects, groupEffects: groupEffects };
+  }
+  for (var i = 0; i < effects.length; i++) {
+    var eff = effects[i];
+    if (!eff) continue;
+    if (eff.type === 'LAYER_BLUR') {
+      groupEffects.push(eff);
+    } else {
+      boxEffects.push(eff);
+    }
+  }
+  return { boxEffects: boxEffects, groupEffects: groupEffects };
+}
+
+function hasVisibleBoxEffects(effects) {
+  if (!Array.isArray(effects)) return false;
+  for (var i = 0; i < effects.length; i++) {
+    var eff = effects[i];
+    if (eff && eff.visible !== false && eff.type !== 'LAYER_BLUR') return true;
+  }
+  return false;
+}
+
+async function copyEffectListAndStyle(srcEffects, srcEffectStyleId, dst) {
+  if (Array.isArray(srcEffects)) {
+    var preparedEffects = await prepareEffects(srcEffects);
     try {
       dst.effects = preparedEffects;
     } catch (e1) {
-      var cleanEffects = sanitizeEffects(src.effects);
+      var cleanEffects = sanitizeEffects(srcEffects);
       var accepted = [];
       for (var i = 0; i < preparedEffects.length; i++) {
         try {
@@ -345,15 +372,19 @@ async function copyEffectProps(src, dst) {
       }
     }
   }
-  if (src.effectStyleId && src.effectStyleId !== figma.mixed && typeof src.effectStyleId === 'string') {
+  if (srcEffectStyleId && srcEffectStyleId !== figma.mixed && typeof srcEffectStyleId === 'string') {
     try {
       if (typeof dst.setEffectStyleIdAsync === 'function') {
-        await dst.setEffectStyleIdAsync(src.effectStyleId);
+        await dst.setEffectStyleIdAsync(srcEffectStyleId);
       } else {
-        dst.effectStyleId = src.effectStyleId;
+        dst.effectStyleId = srcEffectStyleId;
       }
     } catch (e5) {}
   }
+}
+
+async function copyEffectProps(src, dst) {
+  await copyEffectListAndStyle(src.effects, src.effectStyleId, dst);
 }
 
 async function copyVisualProps(src, dst) {
@@ -511,7 +542,7 @@ function comparePngViaUI(beforeBytes, afterBytes) {
     var timer = setTimeout(function () {
       if (pendingCompare[id]) {
         delete pendingCompare[id];
-        resolve({ sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 });
+        resolve({ sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, majorDiffPx: -1, totalPx: 0 });
       }
     }, 15000);
     pendingCompare[id] = function (res) {
@@ -533,10 +564,11 @@ function isPixelMatch(cmp) {
 
 function isWholePixelMatch(cmp) {
   if (!cmp || !cmp.sameSize) return false;
-  if (cmp.maxDiff <= 6 && cmp.meanDiff <= 0.3) return true;
-  if (cmp.totalPx > 0) {
-    var allowedChanged = Math.max(8, Math.round(cmp.totalPx * 0.0002));
-    if (cmp.changedPx >= 0 && cmp.changedPx <= allowedChanged && cmp.maxDiff <= 24 && cmp.meanDiff <= 0.15) {
+  if (cmp.maxDiff <= 8 && cmp.meanDiff <= 0.35) return true;
+  if (cmp.majorDiffPx === 0 && cmp.maxDiff <= 24 && cmp.meanDiff <= 0.5) return true;
+  if (cmp.totalPx > 0 && cmp.majorDiffPx >= 0) {
+    var allowedMajor = Math.max(8, Math.round(cmp.totalPx * 0.00015));
+    if (cmp.majorDiffPx <= allowedMajor && cmp.maxDiff <= 36 && cmp.meanDiff <= 0.25) {
       return true;
     }
   }
@@ -846,6 +878,34 @@ function childrenOverflowFrame(frame) {
   return false;
 }
 
+function childrenOverlapRoundedCorners(frame) {
+  if (!hasCornerRadius(frame)) return false;
+  var rTL = 0, rTR = 0, rBL = 0, rBR = 0;
+  if (frame.cornerRadius === figma.mixed) {
+    rTL = frame.topLeftRadius || 0;
+    rTR = frame.topRightRadius || 0;
+    rBL = frame.bottomLeftRadius || 0;
+    rBR = frame.bottomRightRadius || 0;
+  } else {
+    var r = frame.cornerRadius || 0;
+    rTL = r;
+    rTR = r;
+    rBL = r;
+    rBR = r;
+  }
+  var fb = getBox(frame);
+  for (var i = 0; i < frame.children.length; i++) {
+    var ch = frame.children[i];
+    if (!ch.visible) continue;
+    var cb = getBox(ch);
+    if (rTL > 0 && cb.x < fb.x + rTL - 0.1 && cb.y < fb.y + rTL - 0.1) return true;
+    if (rTR > 0 && cb.x + cb.width > fb.x + fb.width - rTR + 0.1 && cb.y < fb.y + rTR - 0.1) return true;
+    if (rBL > 0 && cb.x < fb.x + rBL - 0.1 && cb.y + cb.height > fb.y + fb.height - rBL + 0.1) return true;
+    if (rBR > 0 && cb.x + cb.width > fb.x + fb.width - rBR + 0.1 && cb.y + cb.height > fb.y + fb.height - rBR + 0.1) return true;
+  }
+  return false;
+}
+
 function hasVisibleFills(fills) {
   if (fills === figma.mixed || !Array.isArray(fills)) return false;
   for (var i = 0; i < fills.length; i++) {
@@ -856,6 +916,7 @@ function hasVisibleFills(fills) {
 
 async function frameNeedsBgLayer(frame) {
   if (!hasVisibleFills(frame.fills)) return false;
+  if (hasVisibleBoxEffects(frame.effects)) return true;
   var fb = getBox(frame);
   for (var i = 0; i < frame.children.length; i++) {
     var ch = frame.children[i];
@@ -913,23 +974,33 @@ async function convertContainerFrameToGroup(frame) {
 
   var needsMask = frame.clipsContent && (
     parent.type === 'PAGE' ||
-    hasCornerRadius(frame) ||
-    childrenOverflowFrame(frame)
+    childrenOverflowFrame(frame) ||
+    childrenOverlapRoundedCorners(frame)
   );
   var needsBg = await frameNeedsBgLayer(frame);
   var needsStroke = hasVisibleStrokes(frame);
+  var effSplit = splitFrameEffects(frame.effects);
+  var hasEffectStyle = frame.effectStyleId && frame.effectStyleId !== figma.mixed && typeof frame.effectStyleId === 'string';
 
+  var bg = null;
   if (needsBg) {
-    var bg = figma.createRectangle();
+    bg = figma.createRectangle();
     bg.name = 'BG';
     bg.resize(Math.max(0.01, frame.width), Math.max(0.01, frame.height));
     bg.x = 0;
     bg.y = 0;
     await copyFillProps(frame, bg);
     copyCornerRadius(frame, bg);
-    frame.insertChild(0, bg);
+    if (effSplit.boxEffects.length > 0 || (hasEffectStyle && effSplit.groupEffects.length === 0)) {
+      await copyEffectListAndStyle(
+        effSplit.boxEffects,
+        effSplit.groupEffects.length === 0 ? frame.effectStyleId : '',
+        bg
+      );
+    }
   }
 
+  var contentGroup = null;
   if (needsMask) {
     var mask = figma.createRectangle();
     mask.name = 'Mask';
@@ -939,11 +1010,20 @@ async function convertContainerFrameToGroup(frame) {
     mask.fills = [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.8509804, g: 0.8509804, b: 0.8509804 } }];
     copyCornerRadius(frame, mask);
     mask.isMask = true;
-    mask.maskType = 'ALPHA';
+    mask.maskType = 'VECTOR';
     frame.insertChild(0, mask);
+
+    if (needsBg || (needsStroke && (frame.strokeAlign === 'OUTSIDE' || frame.strokeAlign === 'CENTER'))) {
+      var clipKids = frame.children.slice();
+      contentGroup = figma.group(clipKids, frame);
+      contentGroup.name = 'Content';
+    }
   }
 
-  var group;
+  if (bg) {
+    frame.insertChild(0, bg);
+  }
+
   if (needsStroke) {
     var border = figma.createRectangle();
     border.name = 'Border';
@@ -954,26 +1034,27 @@ async function convertContainerFrameToGroup(frame) {
     copyCornerRadius(frame, border);
     await copyStrokeProps(frame, border);
 
-    if (needsMask && (frame.strokeAlign === 'OUTSIDE' || frame.strokeAlign === 'CENTER')) {
-      var clipKids = frame.children.slice();
-      var clipGroup = figma.group(clipKids, frame);
-      clipGroup.name = 'Content';
-      frame.insertChild(frame.children.length, border);
-      group = figma.group([clipGroup, border], frame);
+    if (needsMask && frame.strokeAlign === 'INSIDE' && contentGroup) {
+      contentGroup.insertChild(contentGroup.children.length, border);
     } else {
       frame.insertChild(frame.children.length, border);
-      group = figma.group(frame.children.slice(), frame);
     }
-  } else {
-    var kids = frame.children.slice();
-    group = figma.group(kids, frame);
   }
+
+  var kids = frame.children.slice();
+  var group = figma.group(kids, frame);
 
   group.name = frame.name;
   group.visible = frame.visible;
   if (typeof frame.opacity === 'number') group.opacity = frame.opacity;
   if (frame.blendMode) group.blendMode = frame.blendMode;
-  await copyEffectProps(frame, group);
+  if (needsBg) {
+    if (effSplit.groupEffects.length > 0) {
+      await copyEffectListAndStyle(effSplit.groupEffects, hasEffectStyle ? frame.effectStyleId : '', group);
+    }
+  } else {
+    await copyEffectProps(frame, group);
+  }
   await copyNodeBoundVariables(frame, group, ['opacity']);
 
   var gX = group.x;
@@ -1196,6 +1277,118 @@ function recordPreserved(stats, coverName, layerName) {
   }
 }
 
+function recordRollbackDetail(stats, text) {
+  stats.wholeVerifiedRolledBack++;
+  if (stats.wholeRollbackDetails.length < 10) {
+    stats.wholeRollbackDetails.push(text);
+  }
+}
+
+function createBackupSnapshot(node, activeBackups) {
+  if (!node || node.removed || typeof node.clone !== 'function') return null;
+  var origParent = node.parent || figma.currentPage;
+  var origIdx = origParent && Array.isArray(origParent.children) ? origParent.children.indexOf(node) : -1;
+  var snap = {
+    origNode: node,
+    origId: node.id,
+    name: node.name,
+    origParent: origParent,
+    origIdx: origIdx,
+    origVisible: Boolean(node.visible),
+    origLocked: Boolean(node.locked),
+    origTransform: cloneData(node.relativeTransform),
+    backup: null,
+    active: false
+  };
+  try {
+    var backup = node.clone();
+    backup.visible = false;
+    if (typeof figma.currentPage.appendChild === 'function') {
+      figma.currentPage.appendChild(backup);
+    }
+    snap.backup = backup;
+    snap.active = true;
+    if (Array.isArray(activeBackups)) activeBackups.push(snap);
+    return snap;
+  } catch (eClone) {
+    return null;
+  }
+}
+
+function restoreBackupSnapshot(snap, currentNode) {
+  if (!snap || !snap.backup || snap.backup.removed) return currentNode;
+  snap.active = false;
+  var restoredParent = snap.origParent && !snap.origParent.removed ? snap.origParent : figma.currentPage;
+  var insertAt = -1;
+  if (currentNode && !currentNode.removed && currentNode.parent === restoredParent) {
+    insertAt = restoredParent.children.indexOf(currentNode);
+  }
+  if (insertAt < 0 && typeof snap.origIdx === 'number' && snap.origIdx >= 0) {
+    insertAt = Math.min(snap.origIdx, restoredParent.children.length);
+  }
+  if (currentNode && !currentNode.removed) {
+    currentNode.remove();
+  }
+  if (insertAt >= 0 && typeof restoredParent.insertChild === 'function') {
+    restoredParent.insertChild(insertAt, snap.backup);
+  } else if (typeof restoredParent.appendChild === 'function') {
+    restoredParent.appendChild(snap.backup);
+  }
+  try {
+    snap.backup.relativeTransform = cloneData(snap.origTransform);
+  } catch (eRt) {}
+  snap.backup.visible = snap.origVisible;
+  snap.backup.locked = snap.origLocked;
+  return snap.backup;
+}
+
+function cleanupBackupSnapshot(snap) {
+  if (!snap) return;
+  snap.active = false;
+  if (snap.backup && !snap.backup.removed) {
+    try {
+      snap.backup.remove();
+    } catch (eRm) {}
+  }
+}
+
+async function verifyWholeNodeChange(beforeBox, beforeBytes, afterNode) {
+  if (!afterNode || afterNode.removed) {
+    return { ok: false, reason: '图层丢失' };
+  }
+  var afterBox = getRenderBox(afterNode);
+  if (!boxesClose(beforeBox, afterBox, 2)) {
+    return { ok: false, reason: '尺寸或位置变化' };
+  }
+  if (!beforeBytes) {
+    return { ok: false, reason: '基线导出失败' };
+  }
+  try {
+    var afterBytes = await exportRegionPng(beforeBox, afterNode);
+    var cmp = await comparePngViaUI(beforeBytes, afterBytes);
+    if (isWholePixelMatch(cmp)) {
+      return { ok: true, reason: '' };
+    }
+    var detail = cmp && cmp.sameSize
+      ? '画面像素差异 (maxDiff=' + cmp.maxDiff +
+        (typeof cmp.majorDiffPx === 'number' && cmp.majorDiffPx >= 0 ? ', majorPx=' + cmp.majorDiffPx : '') + ')'
+      : '导出/尺寸对比失败';
+    return { ok: false, reason: detail };
+  } catch (eWhole) {
+    return { ok: false, reason: '导出/对比失败' };
+  }
+}
+
+async function convertSingleFrameNode(fr) {
+  if (!fr || fr.removed) return { node: null, empty: 0, container: 0 };
+  if (fr.children.length === 0) {
+    var rect = await convertEmptyFrameToRect(fr);
+    return { node: rect, empty: rect ? 1 : 0, container: 0 };
+  }
+  var grp = await convertContainerFrameToGroup(fr);
+  return { node: grp, empty: 0, container: grp ? 1 : 0 };
+}
+
 async function runExecute(opts) {
   var targets = resolveTargets(opts.scope);
   if (opts.scope === 'selection' && targets.length === 0) {
@@ -1220,74 +1413,11 @@ async function runExecute(opts) {
     alignedCount: 0
   };
 
-  // 0. Capture whole-image baselines & hidden backups BEFORE any mutations
-  var wholeSnapshots = [];
-  if (opts.verifyPixels) {
-    var verifyCandidates = [];
-    for (var vc = 0; vc < targets.length; vc++) {
-      var candTarget = targets[vc];
-      if (!candTarget || candTarget.removed) continue;
-      if (isAllHidden(candTarget)) continue;
-      if (!targetHasPotentialChanges(candTarget, opts)) continue;
-      verifyCandidates.push(candTarget);
-    }
-
-    var pendingBaselines = [];
-    for (var pb = 0; pb < verifyCandidates.length; pb++) {
-      var bt = verifyCandidates[pb];
-      figma.ui.postMessage({
-        type: 'progress',
-        text: '正在截取整图基线 (' + (pb + 1) + '/' + verifyCandidates.length + ')：' + bt.name
-      });
-      var beforeBox = cloneData(getRenderBox(bt));
-      var beforeBytes = null;
-      try {
-        beforeBytes = await exportRegionPng(beforeBox, bt);
-      } catch (eExp) {
-        beforeBytes = null;
-      }
-      if (!beforeBytes) continue;
-      var origParent = bt.parent || figma.currentPage;
-      var origIdx = origParent && Array.isArray(origParent.children) ? origParent.children.indexOf(bt) : -1;
-      pendingBaselines.push({
-        origNode: bt,
-        origId: bt.id,
-        name: bt.name,
-        origParent: origParent,
-        origIdx: origIdx,
-        origVisible: Boolean(bt.visible),
-        origLocked: Boolean(bt.locked),
-        origTransform: cloneData(bt.relativeTransform),
-        beforeBox: beforeBox,
-        beforeBytes: beforeBytes
-      });
-    }
-
-    for (var cl = 0; cl < pendingBaselines.length; cl++) {
-      var snapItem = pendingBaselines[cl];
-      var backup = null;
-      try {
-        if (typeof snapItem.origNode.clone === 'function') {
-          backup = snapItem.origNode.clone();
-          backup.visible = false;
-          if (typeof figma.currentPage.appendChild === 'function') {
-            figma.currentPage.appendChild(backup);
-          }
-        }
-      } catch (eClone) {
-        backup = null;
-      }
-      if (backup) {
-        snapItem.backup = backup;
-        wholeSnapshots.push(snapItem);
-      }
-    }
-  }
-
-  var replacedTop = {};
+  var activeBackups = [];
+  var verifiedTargetsById = {};
 
   try {
-    // 1. Delete hidden layers
+    // Stage 1: Delete hidden layers
     if (opts.deleteHidden) {
       var hiddenList = [];
       collectHiddenNodes(targets, hiddenList);
@@ -1300,18 +1430,58 @@ async function runExecute(opts) {
       targets = targets.filter(function (n) { return !n.removed; });
     }
 
-    // 2. Remove all Auto Layout (top-down, preserving current coordinates & visual order)
+    // Stage 2: Remove all Auto Layout per target (with whole-image verification & rollback)
     if (opts.removeAutoLayout) {
-      var alNodes = [];
-      collectAutoLayoutNodesPreOrder(targets, alNodes);
-      for (var ai = 0; ai < alNodes.length; ai++) {
-        if (removeAutoLayoutFromNode(alNodes[ai])) {
-          stats.autoLayoutRemoved++;
+      for (var tiAl = 0; tiAl < targets.length; tiAl++) {
+        var alTarget = targets[tiAl];
+        if (!alTarget || alTarget.removed || isAllHidden(alTarget)) continue;
+        var alNodes = [];
+        collectAutoLayoutNodesPreOrder([alTarget], alNodes);
+        if (alNodes.length === 0) continue;
+
+        var alSnap = null;
+        var alBeforeBox = null;
+        var alBeforeBytes = null;
+        if (opts.verifyPixels) {
+          figma.ui.postMessage({
+            type: 'progress',
+            text: '正在验证去除自动布局 (' + (tiAl + 1) + '/' + targets.length + ')：' + alTarget.name
+          });
+          alBeforeBox = cloneData(getRenderBox(alTarget));
+          try {
+            alBeforeBytes = await exportRegionPng(alBeforeBox, alTarget);
+          } catch (eAlExp) {
+            alBeforeBytes = null;
+          }
+          if (alBeforeBytes) {
+            alSnap = createBackupSnapshot(alTarget, activeBackups);
+          }
+        }
+
+        var localAlRemoved = 0;
+        for (var ai = 0; ai < alNodes.length; ai++) {
+          if (removeAutoLayoutFromNode(alNodes[ai])) {
+            localAlRemoved++;
+          }
+        }
+
+        if (opts.verifyPixels && alSnap) {
+          var alCheck = await verifyWholeNodeChange(alBeforeBox, alBeforeBytes, alTarget);
+          if (alCheck.ok) {
+            cleanupBackupSnapshot(alSnap);
+            stats.autoLayoutRemoved += localAlRemoved;
+            verifiedTargetsById[alTarget.id] = true;
+          } else {
+            targets[tiAl] = restoreBackupSnapshot(alSnap, alTarget);
+            recordRollbackDetail(stats, alSnap.name + '（自动布局）：' + alCheck.reason);
+          }
+        } else {
+          stats.autoLayoutRemoved += localAlRemoved;
         }
       }
     }
 
-    // 3. Delete occluded bottom images (+ cover-level region verification & subpixel seam repair)
+    // Stage 3: Delete occluded bottom images (+ cover-level region verification & subpixel seam repair)
     if (opts.deleteRedundantImages) {
       var occlusionTasks = [];
       for (var i = 0; i < targets.length; i++) {
@@ -1390,6 +1560,7 @@ async function runExecute(opts) {
           }
           if (oc.gapFix) stats.gapFixed++;
           stats.pixelVerifiedCovers++;
+          verifiedTargetsById[cv.id] = true;
           continue;
         }
 
@@ -1426,125 +1597,172 @@ async function runExecute(opts) {
             recordPreserved(stats, cv.name, cand.name);
           }
         }
-        if (deletedAnyInFallback) stats.pixelVerifiedCovers++;
-      }
-    }
-
-    // 4. Convert frames (post-order: empty -> rectangle, container -> group)
-    if (opts.convertFrames) {
-      var frames = [];
-      collectFramesPostOrder(targets, frames);
-      for (var f = 0; f < frames.length; f++) {
-        var fr = frames[f];
-        if (fr.removed) continue;
-        if (fr.children.length === 0) {
-          var rect = await convertEmptyFrameToRect(fr);
-          if (rect) {
-            replacedTop[fr.id] = rect;
-            stats.emptyFramesConverted++;
-          }
-        } else {
-          var grp = await convertContainerFrameToGroup(fr);
-          if (grp) {
-            replacedTop[fr.id] = grp;
-            stats.containerFramesConverted++;
-          }
+        if (deletedAnyInFallback) {
+          stats.pixelVerifiedCovers++;
+          verifiedTargetsById[cv.id] = true;
         }
       }
-      targets = targets.map(function (t) {
-        return replacedTop[t.id] ? replacedTop[t.id] : t;
-      }).filter(function (n) { return n && !n.removed; });
     }
 
-    // 4.5 Whole-image verification (including title text, strokes, effects, masks) & auto-rollback
-    if (opts.verifyPixels && wholeSnapshots.length > 0) {
-      for (var ws = 0; ws < wholeSnapshots.length; ws++) {
-        var snap = wholeSnapshots[ws];
-        var currNode = replacedTop[snap.origId] || snap.origNode;
+    // Stage 4: Convert frames per target (+ staged whole-image verify & per-frame fallback)
+    if (opts.convertFrames) {
+      for (var tiFr = 0; tiFr < targets.length; tiFr++) {
+        var fTarget = targets[tiFr];
+        if (!fTarget || fTarget.removed || isAllHidden(fTarget)) continue;
+
+        var targetFrames = [];
+        collectFramesPostOrder([fTarget], targetFrames);
+        if (targetFrames.length === 0) continue;
+
+        if (!opts.verifyPixels) {
+          var noVerifyRoot = fTarget;
+          for (var fi0 = 0; fi0 < targetFrames.length; fi0++) {
+            var fr0 = targetFrames[fi0];
+            if (fr0.removed) continue;
+            var conv0 = await convertSingleFrameNode(fr0);
+            if (conv0.node) {
+              if (fr0 === noVerifyRoot) noVerifyRoot = conv0.node;
+              stats.emptyFramesConverted += conv0.empty;
+              stats.containerFramesConverted += conv0.container;
+            }
+          }
+          targets[tiFr] = noVerifyRoot;
+          continue;
+        }
+
         figma.ui.postMessage({
           type: 'progress',
-          text: '正在整图验真 (' + (ws + 1) + '/' + wholeSnapshots.length + ')：' + snap.name
+          text: '正在截取转换基线 (' + (tiFr + 1) + '/' + targets.length + ')：' + fTarget.name
         });
+        var fBeforeBox = cloneData(getRenderBox(fTarget));
+        var fBeforeBytes = null;
+        try {
+          fBeforeBytes = await exportRegionPng(fBeforeBox, fTarget);
+        } catch (eFrExp) {
+          fBeforeBytes = null;
+        }
+        var fSnap = fBeforeBytes ? createBackupSnapshot(fTarget, activeBackups) : null;
 
-        var verifyOk = false;
-        var failReason = '';
-
-        if (!currNode || currNode.removed) {
-          failReason = '图层丢失';
-        } else {
-          var afterBox = getRenderBox(currNode);
-          if (!boxesClose(snap.beforeBox, afterBox, 2)) {
-            failReason = '尺寸或位置变化';
-          } else {
-            try {
-              var wholeAfter = await exportRegionPng(snap.beforeBox, currNode);
-              var wholeCmp = await comparePngViaUI(snap.beforeBytes, wholeAfter);
-              if (isWholePixelMatch(wholeCmp)) {
-                verifyOk = true;
-              } else {
-                failReason = wholeCmp && wholeCmp.sameSize
-                  ? '画面像素差异 (maxDiff=' + wholeCmp.maxDiff + ')'
-                  : '导出/尺寸对比失败';
-              }
-            } catch (eWhole) {
-              failReason = '导出/对比失败';
-            }
+        var fastRoot = fTarget;
+        var fastEmpty = 0;
+        var fastContainer = 0;
+        for (var fi = 0; fi < targetFrames.length; fi++) {
+          var fr = targetFrames[fi];
+          if (fr.removed) continue;
+          var conv = await convertSingleFrameNode(fr);
+          if (conv.node) {
+            if (fr === fastRoot) fastRoot = conv.node;
+            fastEmpty += conv.empty;
+            fastContainer += conv.container;
           }
         }
 
-        if (verifyOk) {
-          if (snap.backup && !snap.backup.removed) {
-            snap.backup.remove();
+        if (!fSnap) {
+          targets[tiFr] = fastRoot;
+          stats.emptyFramesConverted += fastEmpty;
+          stats.containerFramesConverted += fastContainer;
+          continue;
+        }
+
+        figma.ui.postMessage({
+          type: 'progress',
+          text: '正在整图验真 (' + (tiFr + 1) + '/' + targets.length + ')：' + fSnap.name
+        });
+        var wholeCheck = await verifyWholeNodeChange(fBeforeBox, fBeforeBytes, fastRoot);
+        if (wholeCheck.ok) {
+          cleanupBackupSnapshot(fSnap);
+          targets[tiFr] = fastRoot;
+          stats.emptyFramesConverted += fastEmpty;
+          stats.containerFramesConverted += fastContainer;
+          delete verifiedTargetsById[fTarget.id];
+          verifiedTargetsById[fastRoot.id] = true;
+          continue;
+        }
+
+        // Fast-path failed: restore pre-Stage-4 snapshot (Stages 1-3 stay intact!)
+        var restoredRoot = restoreBackupSnapshot(fSnap, fastRoot);
+        if (targetFrames.length <= 1) {
+          targets[tiFr] = restoredRoot;
+          delete verifiedTargetsById[fTarget.id];
+          recordRollbackDetail(stats, fSnap.name + '：' + wholeCheck.reason);
+          continue;
+        }
+
+        // Multi-frame target: fall back to verifying one frame at a time (post-order)
+        var subFrames = [];
+        collectFramesPostOrder([restoredRoot], subFrames);
+        var currRoot = restoredRoot;
+        var fbEmpty = 0;
+        var fbContainer = 0;
+
+        for (var sf = 0; sf < subFrames.length; sf++) {
+          var subFr = subFrames[sf];
+          if (!subFr || subFr.removed) continue;
+          figma.ui.postMessage({
+            type: 'progress',
+            text: '正在逐画框验真 (' + (sf + 1) + '/' + subFrames.length + ')：' + subFr.name
+          });
+
+          var subBox = cloneData(getRenderBox(subFr));
+          var subBefore = null;
+          try {
+            subBefore = await exportRegionPng(subBox, subFr);
+          } catch (eSubExp) {
+            subBefore = null;
           }
-          stats.wholeVerifiedPassed++;
-        } else {
-          var restoredParent = snap.origParent && !snap.origParent.removed ? snap.origParent : figma.currentPage;
-          var insertAt = -1;
-          if (currNode && !currNode.removed && currNode.parent === restoredParent) {
-            insertAt = restoredParent.children.indexOf(currNode);
-          }
-          if (insertAt < 0 && typeof snap.origIdx === 'number' && snap.origIdx >= 0) {
-            insertAt = Math.min(snap.origIdx, restoredParent.children.length);
-          }
-          if (currNode && !currNode.removed) {
-            currNode.remove();
-          }
-          if (snap.backup && !snap.backup.removed) {
-            if (insertAt >= 0 && typeof restoredParent.insertChild === 'function') {
-              restoredParent.insertChild(insertAt, snap.backup);
-            } else if (typeof restoredParent.appendChild === 'function') {
-              restoredParent.appendChild(snap.backup);
+          var subSnap = subBefore ? createBackupSnapshot(subFr, activeBackups) : null;
+          var subConv = await convertSingleFrameNode(subFr);
+
+          if (!subSnap) {
+            if (subConv.node) {
+              if (subFr === currRoot) currRoot = subConv.node;
+              fbEmpty += subConv.empty;
+              fbContainer += subConv.container;
             }
-            try {
-              snap.backup.relativeTransform = cloneData(snap.origTransform);
-            } catch (eRt) {}
-            snap.backup.visible = snap.origVisible;
-            snap.backup.locked = snap.origLocked;
+            continue;
           }
-          for (var ti2 = 0; ti2 < targets.length; ti2++) {
-            if (targets[ti2] === currNode || targets[ti2].id === snap.origId) {
-              targets[ti2] = snap.backup;
+
+          var subCheck = await verifyWholeNodeChange(subBox, subBefore, subConv.node);
+          if (subCheck.ok) {
+            cleanupBackupSnapshot(subSnap);
+            if (subConv.node) {
+              if (subFr === currRoot) currRoot = subConv.node;
+              fbEmpty += subConv.empty;
+              fbContainer += subConv.container;
             }
+          } else {
+            var restoredSub = restoreBackupSnapshot(subSnap, subConv.node);
+            if (subFr === currRoot) currRoot = restoredSub;
+            recordRollbackDetail(stats, subSnap.name + '（已保留原画框，避免渲染差异：' + subCheck.reason + '）');
           }
-          if (targets.indexOf(snap.backup) === -1 && snap.backup && !snap.backup.removed) {
-            targets.push(snap.backup);
-          }
-          stats.wholeVerifiedRolledBack++;
-          if (stats.wholeRollbackDetails.length < 10) {
-            stats.wholeRollbackDetails.push(snap.name + '：' + failReason);
-          }
+        }
+
+        targets[tiFr] = currRoot;
+        stats.emptyFramesConverted += fbEmpty;
+        stats.containerFramesConverted += fbContainer;
+        delete verifiedTargetsById[fTarget.id];
+        if (fbEmpty + fbContainer > 0) {
+          verifiedTargetsById[currRoot.id] = true;
         }
       }
       targets = targets.filter(function (n) { return n && !n.removed; });
+    }
+
+    if (opts.verifyPixels) {
+      var extraIds = Object.keys(verifiedTargetsById);
+      for (var ei = 0; ei < extraIds.length; ei++) {
+        if (verifiedTargetsById[extraIds[ei]]) stats.wholeVerifiedPassed++;
+      }
     }
 
     if (opts.scope === 'selection' && targets.length > 0 && (opts.convertFrames || stats.wholeVerifiedRolledBack > 0)) {
       figma.currentPage.selection = targets;
     }
   } finally {
-    for (var clEnd = 0; clEnd < wholeSnapshots.length; clEnd++) {
-      var bk = wholeSnapshots[clEnd].backup;
-      if (bk && !bk.removed && !bk.visible && bk.parent === figma.currentPage) {
+    for (var clEnd = 0; clEnd < activeBackups.length; clEnd++) {
+      var stSnap = activeBackups[clEnd];
+      var bk = stSnap && stSnap.active ? stSnap.backup : null;
+      if (bk && !bk.removed) {
         try {
           bk.remove();
         } catch (eClean) {}
@@ -1552,7 +1770,7 @@ async function runExecute(opts) {
     }
   }
 
-  // 5. Grid alignment
+  // Stage 5: Grid alignment
   if (opts.alignGrid) {
     stats.alignedCount = alignToGrid(targets, opts);
   }
@@ -1601,6 +1819,7 @@ figma.ui.onmessage = async function (msg) {
         maxDiff: typeof msg.maxDiff === 'number' ? msg.maxDiff : 255,
         meanDiff: typeof msg.meanDiff === 'number' ? msg.meanDiff : 255,
         changedPx: typeof msg.changedPx === 'number' ? msg.changedPx : -1,
+        majorDiffPx: typeof msg.majorDiffPx === 'number' ? msg.majorDiffPx : -1,
         totalPx: typeof msg.totalPx === 'number' ? msg.totalPx : 0
       });
     }

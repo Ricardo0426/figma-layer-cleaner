@@ -339,7 +339,7 @@
         b1 = await createImageBitmap(new Blob([beforeBytes]));
         b2 = await createImageBitmap(new Blob([afterBytes]));
         if (b1.width !== b2.width || b1.height !== b2.height || b1.width === 0 || b1.height === 0) {
-          return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 };
+          return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, majorDiffPx: -1, totalPx: 0 };
         }
         const w = b1.width;
         const h = b1.height;
@@ -360,6 +360,7 @@
         let maxDiff = 0;
         let sumDiff = 0;
         let changedPx = 0;
+        let majorDiffPx = 0;
         for (let i = 0; i < d1.length; i += 4) {
           const dr = Math.abs(d1[i] - d2[i]);
           const dg = Math.abs(d1[i + 1] - d2[i + 1]);
@@ -368,12 +369,13 @@
           const pxMax = Math.max(dr, dg, db, da);
           if (pxMax > maxDiff) maxDiff = pxMax;
           if (pxMax > 4) changedPx++;
+          if (pxMax > 24) majorDiffPx++;
           sumDiff += dr + dg + db + da;
         }
         const meanDiff = sumDiff / d1.length;
-        return { sameSize: true, maxDiff, meanDiff, changedPx, totalPx: w * h };
+        return { sameSize: true, maxDiff, meanDiff, changedPx, majorDiffPx, totalPx: w * h };
       } catch (e) {
-        return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, totalPx: 0 };
+        return { sameSize: false, maxDiff: 255, meanDiff: 255, changedPx: -1, majorDiffPx: -1, totalPx: 0 };
       } finally {
         if (b1 && typeof b1.close === 'function') b1.close();
         if (b2 && typeof b2.close === 'function') b2.close();
@@ -433,6 +435,7 @@
             maxDiff: cmp.maxDiff,
             meanDiff: cmp.meanDiff,
             changedPx: cmp.changedPx,
+            majorDiffPx: cmp.majorDiffPx,
             totalPx: cmp.totalPx
           }
         }, '*');
@@ -469,7 +472,7 @@
             `• 空画框转矩形：${d.emptyFramesConverted} 个\n` +
             `• 容器画框转组：${d.containerFramesConverted} 个\n` +
             ((d.wholeVerifiedPassed > 0 || d.wholeVerifiedRolledBack > 0)
-              ? `• 整图像素验真：通过 ${d.wholeVerifiedPassed} 组，差异回滚 ${d.wholeVerifiedRolledBack} 组\n`
+              ? `• 整图像素验真：通过 ${d.wholeVerifiedPassed} 组，保留/回滚 ${d.wholeVerifiedRolledBack} 项\n`
               : '') +
             `• 网格对齐移动：${d.alignedCount} 项`;
           if (Array.isArray(d.preservedDetails) && d.preservedDetails.length > 0) {
